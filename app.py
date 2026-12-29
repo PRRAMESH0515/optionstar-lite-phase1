@@ -76,6 +76,14 @@ state = {
                        "ce_checks": list(), "pe_checks": list(), "strike_rows": list()},
         "market_trend": {"label": "NEUTRAL", "confidence_pct": 50.0, "net_vote": 0.0,
                          "votes": list()},
+        # Phase 2 simple view (additive): header legs, strike table, power.
+        "ce_last": 0.0, "pe_last": 0.0, "ce_poc": 0.0, "pe_poc": 0.0,
+        "ce_vwap": 0.0, "pe_vwap": 0.0,
+        "legs": {"ce_last": 0.0, "pe_last": 0.0, "ce_poc": 0.0,
+                 "pe_poc": 0.0, "ce_vwap": 0.0, "pe_vwap": 0.0},
+        "strike_table": list(),
+        "power": {"call_power": 0, "put_power": 0, "sentiment": "Neutral",
+                  "history": list()},
     }
 }
 
@@ -379,6 +387,98 @@ def compute_market_trend(bars, multitrend, straddle, spot=0.0,
             "net_vote": round(net, 2), "votes": votes}
 
 
+# --- Phase 2 simple view helpers (display/state only, approximations) ---
+_power_history = list()  # last 5 minute snapshots, in-memory only
+
+
+def compute_power(bars):
+    """Simple Call/Put Power estimate (NOT OptionStar order-flow power).
+
+    power_leg = total session volume of leg x (last price - leg VWAP)/VWAP.
+    Sign: price above VWAP -> buyers in control -> positive power;
+    price below VWAP -> sellers in control -> negative power.
+    Magnitude scales with traded volume and distance from VWAP.
+    Sentiment names the stronger side, e.g. CE power strongly negative
+    with PE power positive -> "Call Sellers Strong" (bearish), matching
+    the wording in OptionStar Power History screenshots.
+    """
+    if not bars:
+        return {"call_power": 0, "put_power": 0, "sentiment": "Neutral"}
+    ce_vwap, _ = _leg_vwap_poc(bars, "ce")
+    pe_vwap, _ = _leg_vwap_poc(bars, "pe")
+    ce_vol = sum(max(float(b.get("cv", 0) or 0), 0.0) for b in bars)
+    pe_vol = sum(max(float(b.get("pv", 0) or 0), 0.0) for b in bars)
+    cc = float(bars[-1].get("cc", 0.0) or 0.0)
+    pc = float(bars[-1].get("pc", 0.0) or 0.0)
+    call_power = int(round(ce_vol * (cc - ce_vwap) / ce_vwap)) if ce_vwap > 0 else 0
+    put_power = int(round(pe_vol * (pc - pe_vwap) / pe_vwap)) if pe_vwap > 0 else 0
+    if call_power == 0 and put_power == 0:
+        sentiment = "Neutral"
+    elif call_power < 0 and put_power > 0:  # bearish
+        sentiment = ("Call Sellers Strong" if abs(call_power) >= put_power
+                     else "Put Buyers Strong")
+    elif call_power > 0 and put_power < 0:  # bullish
+        sentiment = ("Put Sellers Strong" if abs(put_power) >= call_power
+                     else "Call Buyers Strong")
+    elif call_power >= 0 and put_power >= 0:
+        sentiment = "Call Buyers Strong" if call_power >= put_power else "Put Buyers Strong"
+    else:  # both negative
+        sentiment = "Call Sellers Strong" if abs(call_power) >= abs(put_power) else "Put Sellers Strong"
+    return {"call_power": call_power, "put_power": put_power,
+            "sentiment": sentiment}
+
+
+def compute_strike_table(bars, strike_map, selected_strike, step, spot,
+                         multitrend):
+    """Simple 5-strike table (+/-2 steps) for the Phase 2 UI.
+
+    Neighbour strikes have only LTP snapshots (no candles), so their
+    2 trend dots inherit the selected strike's trend colour - OptionStar
+    samples show uniform CE/PE trend across strikes. Parity lean is
+    still included per row for reference.
+    Selected strike dots come from its real 5 checks (>=3 green -> GG).
+    Meter = abs(spot - strike). Falls back to selected strike only when
+    strike_map has no LTPs.
+    """
+    rows = list()
+    lean_by_strike = {r["strike"]: r for r in (multitrend or {}).get("strike_rows", list())}
+    if strike_map and selected_strike and step:
+        for offset in (-2, -1, 0, 1, 2):
+            strike = int(selected_strike) + offset * int(step)
+            legs = strike_map.get(str(strike))
+            if not legs:
+                continue
+            ce_ltp = float(legs.get("ce_ltp", 0.0) or 0.0)
+            pe_ltp = float(legs.get("pe_ltp", 0.0) or 0.0)
+            lean = lean_by_strike.get(strike, {}).get("lean", "FLAT")
+            if offset == 0 and bars:
+                ce_dots = "GG" if (multitrend or {}).get("ce_green", 0) >= 3 else "RR"
+                pe_dots = "GG" if (multitrend or {}).get("pe_green", 0) >= 3 else "RR"
+                ce_ltp = ce_ltp or float(bars[-1].get("cc", 0.0) or 0.0)
+                pe_ltp = pe_ltp or float(bars[-1].get("pc", 0.0) or 0.0)
+            else:
+                # Neighbours have no candles; OptionStar samples show the
+                # same CE/PE trend colour across strikes, so inherit the
+                # selected strike's trend (parity lean kept in row data).
+                ce_dots = "GG" if (multitrend or {}).get("ce_green", 0) >= 3 else "RR"
+                pe_dots = "GG" if (multitrend or {}).get("pe_green", 0) >= 3 else "RR"
+            rows.append({"strike": strike, "ce_ltp": round(ce_ltp, 2),
+                         "pe_ltp": round(pe_ltp, 2), "ce_dots": ce_dots,
+                         "pe_dots": pe_dots, "lean": lean,
+                         "selected": offset == 0,
+                         "meter": round(abs(float(spot or 0.0) - strike), 2) if spot else 0.0})
+    if not rows and selected_strike and bars:
+        strike = int(selected_strike)
+        rows.append({"strike": strike,
+                     "ce_ltp": round(float(bars[-1].get("cc", 0.0) or 0.0), 2),
+                     "pe_ltp": round(float(bars[-1].get("pc", 0.0) or 0.0), 2),
+                     "ce_dots": "GG" if (multitrend or {}).get("ce_green", 0) >= 3 else "RR",
+                     "pe_dots": "GG" if (multitrend or {}).get("pe_green", 0) >= 3 else "RR",
+                     "lean": "FLAT", "selected": True,
+                     "meter": round(abs(float(spot or 0.0) - strike), 2) if spot else 0.0})
+    return rows
+
+
 def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
                    zone_res=0.0, zone_sup=0.0):
     """Bundle Phase 1 indicators for /api/state (additive 'phase1' key)."""
@@ -387,7 +487,31 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
     multitrend = compute_multitrend(bars, strike_map, selected_strike, step, spot)
     market = compute_market_trend(bars, multitrend, straddle, spot,
                                   selected_strike, zone_res, zone_sup)
-    return {"straddle": straddle, "multitrend": multitrend, "market_trend": market}
+    # Phase 2 simple view: header legs + strike table + power (display only).
+    ce_vwap, ce_poc = _leg_vwap_poc(bars, "ce")
+    pe_vwap, pe_poc = _leg_vwap_poc(bars, "pe")
+    legs = {"ce_last": round(float(bars[-1].get("cc", 0.0) or 0.0), 2) if bars else 0.0,
+            "pe_last": round(float(bars[-1].get("pc", 0.0) or 0.0), 2) if bars else 0.0,
+            "ce_poc": round(ce_poc, 2), "pe_poc": round(pe_poc, 2),
+            "ce_vwap": round(ce_vwap, 2), "pe_vwap": round(pe_vwap, 2)}
+    power = compute_power(bars)
+    if bars:  # keep last 5 minute snapshots; same minute updates in place
+        snap = {"time": str(bars[-1].get("t", "")), "call_power": power["call_power"],
+                "put_power": power["put_power"], "sentiment": power["sentiment"]}
+        if _power_history and _power_history[-1]["time"] == snap["time"]:
+            _power_history[-1] = snap
+        else:
+            _power_history.append(snap)
+            del _power_history[:-5]
+    power["history"] = list(reversed(_power_history))
+    return {"straddle": straddle, "multitrend": multitrend, "market_trend": market,
+            "ce_last": legs["ce_last"], "pe_last": legs["pe_last"],
+            "ce_poc": legs["ce_poc"], "pe_poc": legs["pe_poc"],
+            "ce_vwap": legs["ce_vwap"], "pe_vwap": legs["pe_vwap"],
+            "legs": legs,
+            "strike_table": compute_strike_table(bars, strike_map, selected_strike,
+                                                 step, spot, multitrend),
+            "power": power}
 
 
 def evaluate_priority_signals(bars, is_sensex, lot_qty):
@@ -1079,14 +1203,20 @@ HTML += '<div class="kpi"><span>WIN / LOSS - OPEN P&L</span><b id="wlKpi">0W / 0
 HTML += '<div class="kpi"><span>AUTO SWING-LOW SL (PTS)</span><b id="slKpi" style="color:#f59e0b">NONE</b></div>'
 HTML += '<div class="kpi"><span>CALL LTP / CE ORB MID</span><b id="ceKpi" style="color:#14b8a6">0.00 / 0.00</b></div>'
 HTML += '<div class="kpi"><span>PUT LTP / PE ORB MID</span><b id="peKpi" style="color:#f43f5e">0.00 / 0.00</b></div></div>'
-HTML += '<div class="box" id="phase1Box"><b style="font-size:11px;color:var(--sub)">PHASE 1 - MULTITREND / MARKET TREND / STR (APPROX):</b>'
-HTML += '<div style="display:flex;flex-wrap:wrap;gap:14px;margin-top:5px;font-size:12px;font-weight:800">'
-HTML += '<span>MultiTrend: <span id="mtLbl">NEUTRAL</span></span>'
-HTML += '<span>CE <span id="ceDots">RRRRR</span> <span id="ceGR">0G/5R</span></span>'
-HTML += '<span>PE <span id="peDots">RRRRR</span> <span id="peGR">0G/5R</span></span>'
-HTML += '<span>Market Trend: <span id="mktLbl">NEUTRAL</span> <span id="mktConf">50%</span></span>'
-HTML += '<span>STR <span id="strVal">0.00</span> / TLOC <span id="strTloc">0.00</span> (<span id="strTrend">FLAT</span>, <span id="strRaise">NONE</span>)</span>'
-HTML += '</div><div id="mktVotes" style="font-size:10px;color:var(--sub);margin-top:4px"></div></div>'
+# Phase 2 simple view: header cards + strike table + power (approx, display only)
+HTML += '<div class="box" id="phase1Box"><b style="font-size:11px;color:var(--sub)">SIMPLE VIEW - POC / TLOC / TREND / POWER (APPROX):</b>'
+HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">'
+for _lbl, _id, _col in [("Call Last Close","callLast","#14b8a6"),("Put Last Close","putLast","#f43f5e"),
+                        ("CALL POC","callPoc","#10b981"),("PUT POC","putPoc","#ef4444"),
+                        ("STRADDLE TLOC","strTloc","#f59e0b")]:
+    HTML += '<div class="kpi" style="flex:1;min-width:105px"><span>' + _lbl + '</span><b id="' + _id + '" style="color:' + _col + ';font-size:17px">0.00</b></div>'
+HTML += '<div class="kpi" style="flex:1;min-width:105px"><span>MultiTrend</span><b id="mtLbl" style="font-size:15px">NEUTRAL</b></div>'
+HTML += '<div class="kpi" style="flex:1.4;min-width:150px"><span>Market Trend</span><b style="font-size:15px"><span id="mktLbl">NEUTRAL</span> <span id="mktConf" style="font-size:11px;color:var(--sub)">50%</span></b>'
+HTML += '<span style="font-size:11px;font-weight:800">CE <span id="ceDots">RRRRR</span> <span id="ceGR">0G/5R</span> &nbsp; PE <span id="peDots">RRRRR</span> <span id="peGR">0G/5R</span></span></div></div>'
+HTML += '<div style="font-size:11px;font-weight:800;margin-top:6px">STR <span id="strVal">0.00</span> (<span id="strTrend">FLAT</span>, <span id="strRaise">NONE</span>) &nbsp;|&nbsp; Call Power <span id="callPow">0</span> &nbsp; Put Power <span id="putPow">0</span> &nbsp; <span id="powSent">Neutral</span></div>'
+HTML += '<div id="powHist" style="font-size:10px;color:var(--sub);margin-top:2px"></div>'
+HTML += '<table style="margin-top:6px"><thead><tr><th>Strike</th><th>CE LTP</th><th>CE Trend</th><th>PE LTP</th><th>PE Trend</th><th>Meter</th></tr></thead><tbody id="strikeBody"></tbody></table>'
+HTML += '<div id="mktVotes" style="font-size:10px;color:var(--sub);margin-top:4px"></div></div>'
 HTML += '<div class="box" style="overflow-x:auto" id="scrollWrap"><canvas id="cv" height="270"></canvas>'
 HTML += '<div id="tsPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
 HTML += '<div style="font-size:10px;font-weight:800;color:#38bdf8;padding-left:10px">DUAL CE (BLUE) & PE (RED) TRENDSCALPER (-100 TO +100) - ZERO CROSSOVER DOTS</div>'
@@ -1569,6 +1699,20 @@ HTML += """
     document.getElementById('strTrend').innerText = st.trend||'FLAT';
     document.getElementById('strRaise').innerText = st.raise_flag||'NONE';
     document.getElementById('mktVotes').innerText = (mk.votes||new Array()).map(v=>v.name+': '+(v.vote>0?'+':'')+v.vote).join(' | ');
+    // Phase 2 simple view fields
+    const lg = ph.legs || {};
+    document.getElementById('callLast').innerText = (lg.ce_last!=null?lg.ce_last:(d.ce_ltp||0)).toFixed(2);
+    document.getElementById('putLast').innerText = (lg.pe_last!=null?lg.pe_last:(d.pe_ltp||0)).toFixed(2);
+    document.getElementById('callPoc').innerText = (ph.ce_poc||0).toFixed(2);
+    document.getElementById('putPoc').innerText = (ph.pe_poc||0).toFixed(2);
+    const pw = ph.power || {};
+    const fmtPow = v => (v||0).toLocaleString('en-IN');
+    const cpEl = document.getElementById('callPow'), ppEl = document.getElementById('putPow');
+    cpEl.innerText = fmtPow(pw.call_power); cpEl.style.color = (pw.call_power||0)>=0 ? '#10b981' : '#ef4444';
+    ppEl.innerText = fmtPow(pw.put_power); ppEl.style.color = (pw.put_power||0)>=0 ? '#10b981' : '#ef4444';
+    document.getElementById('powSent').innerText = pw.sentiment || 'Neutral';
+    document.getElementById('powHist').innerText = (pw.history||new Array()).map(h=>h.time+' CE '+fmtPow(h.call_power)+' / PE '+fmtPow(h.put_power)+' '+h.sentiment).join('  |  ');
+    document.getElementById('strikeBody').innerHTML = (ph.strike_table||new Array()).map(r=>'<tr'+(r.selected?' style="font-weight:800"':'')+'><td>'+r.strike+(r.selected?' *':'')+'</td><td>'+(r.ce_ltp||0).toFixed(2)+'</td><td>'+dotHtml(r.ce_dots)+'</td><td>'+(r.pe_ltp||0).toFixed(2)+'</td><td>'+dotHtml(r.pe_dots)+'</td><td>'+(r.meter||0).toFixed(2)+'</td></tr>').join('');
     draw(d);
   }catch(e){}
 }
