@@ -382,6 +382,7 @@ def compute_market_trend(bars, multitrend, straddle, spot=0.0,
 def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
                    zone_res=0.0, zone_sup=0.0):
     """Bundle Phase 1 indicators for /api/state (additive 'phase1' key)."""
+    bars = [b for b in (bars or []) if (float(b.get("cc",0) or 0)>0 or float(b.get("pc",0) or 0)>0) and str(b.get("t","09:15"))<="15:30"]
     straddle = compute_straddle(bars)
     multitrend = compute_multitrend(bars, strike_map, selected_strike, step, spot)
     market = compute_market_trend(bars, multitrend, straddle, spot,
