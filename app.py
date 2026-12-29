@@ -84,6 +84,12 @@ state = {
         "strike_table": list(),
         "power": {"call_power": 0, "put_power": 0, "sentiment": "Neutral",
                   "history": list()},
+        # Phase 3 (additive): DEX volume profile + DOM approx.
+        "dex": {"ce": list(), "pe": list(), "ce_poc": 0.0, "pe_poc": 0.0,
+                "ce_total_vol": 0, "pe_total_vol": 0, "net": 0},
+        "dom": {"label": "DOM (approx, 15m candle volume split)",
+                "ce_buy_vol": 0, "ce_sell_vol": 0, "pe_buy_vol": 0,
+                "pe_sell_vol": 0, "ce_net": 0, "pe_net": 0, "bars": 0},
     }
 }
 
@@ -437,7 +443,7 @@ def compute_strike_table(bars, strike_map, selected_strike, step, spot,
     samples show uniform CE/PE trend across strikes. Parity lean is
     still included per row for reference.
     Selected strike dots come from its real 5 checks (>=3 green -> GG).
-    Meter = abs(spot - strike). Falls back to selected strike only when
+    Meter = abs(CE LTP - PE LTP) (validated 29 Dec: |0.05-221.95|=221.90). Falls back to selected strike only when
     strike_map has no LTPs.
     """
     rows = list()
@@ -466,7 +472,7 @@ def compute_strike_table(bars, strike_map, selected_strike, step, spot,
                          "pe_ltp": round(pe_ltp, 2), "ce_dots": ce_dots,
                          "pe_dots": pe_dots, "lean": lean,
                          "selected": offset == 0,
-                         "meter": round(abs(float(spot or 0.0) - strike), 2) if spot else 0.0})
+                         "meter": round(abs(ce_ltp - pe_ltp), 2)})
     if not rows and selected_strike and bars:
         strike = int(selected_strike)
         rows.append({"strike": strike,
@@ -475,8 +481,73 @@ def compute_strike_table(bars, strike_map, selected_strike, step, spot,
                      "ce_dots": "GG" if (multitrend or {}).get("ce_green", 0) >= 3 else "RR",
                      "pe_dots": "GG" if (multitrend or {}).get("pe_green", 0) >= 3 else "RR",
                      "lean": "FLAT", "selected": True,
-                     "meter": round(abs(float(spot or 0.0) - strike), 2) if spot else 0.0})
+                     "meter": round(abs(float(bars[-1].get("cc", 0.0) or 0.0) - float(bars[-1].get("pc", 0.0) or 0.0)), 2)})
     return rows
+
+
+def compute_dex(bars, top_n=8):
+    """DEX Profile approx: session volume-by-price per leg.
+
+    Bins each 1-min bar close to nearest 0.5 pt (same binning as POC),
+    sums leg volume per bin, keeps top_n bins by volume, sorted by
+    price descending for display. pct = share of leg total volume.
+    net = CE total vol - PE total vol (approx dominance, not order flow).
+    """
+    out = {"ce": list(), "pe": list(), "ce_poc": 0.0, "pe_poc": 0.0,
+           "ce_total_vol": 0, "pe_total_vol": 0, "net": 0}
+    if not bars:
+        return out
+    for leg, ck, vk in (("ce", "cc", "cv"), ("pe", "pc", "pv")):
+        bins = dict()
+        total = 0.0
+        for b in bars:
+            close = float(b.get(ck, 0.0) or 0.0)
+            if close <= 0:
+                continue
+            vol = max(float(b.get(vk, 0) or 0), 0.0)
+            bin_px = round(close * 2.0) / 2.0
+            bins[bin_px] = bins.get(bin_px, 0.0) + vol
+            total += vol
+        top = sorted(bins.items(), key=lambda kv: kv[1], reverse=True)[:top_n]
+        rows = [{"price": round(px, 2), "volume": int(round(vol)),
+                 "pct": round(100.0 * vol / total, 1) if total > 0 else 0.0}
+                for px, vol in sorted(top, key=lambda kv: kv[0], reverse=True)]
+        out[leg] = rows
+        out[leg + "_poc"] = round(max(bins, key=bins.get), 2) if bins else 0.0
+        out[leg + "_total_vol"] = int(round(total))
+    out["net"] = out["ce_total_vol"] - out["pe_total_vol"]
+    return out
+
+
+def compute_dom(bars, window=15):
+    """DOM approx from last `window` 1-min candles (no depth feed used).
+
+    Dhan quote depth is not extracted/stored by this app (quote_data is
+    only read for last_price), and no new API calls are added, so this
+    splits recent candle volume by direction: close>open -> buy volume,
+    close<open -> sell volume, flat -> half/half. Approx only.
+    """
+    out = {"label": "DOM (approx, 15m candle volume split)",
+           "ce_buy_vol": 0, "ce_sell_vol": 0, "pe_buy_vol": 0,
+           "pe_sell_vol": 0, "ce_net": 0, "pe_net": 0, "bars": 0}
+    recent = (bars or [])[-window:]
+    out["bars"] = len(recent)
+    for leg, ok, ck, vk in (("ce", "co", "cc", "cv"), ("pe", "po", "pc", "pv")):
+        buy = sell = 0.0
+        for b in recent:
+            vol = max(float(b.get(vk, 0) or 0), 0.0)
+            o, c = float(b.get(ok, 0.0) or 0.0), float(b.get(ck, 0.0) or 0.0)
+            if c > o:
+                buy += vol
+            elif c < o:
+                sell += vol
+            else:
+                buy += vol / 2.0
+                sell += vol / 2.0
+        out[leg + "_buy_vol"] = int(round(buy))
+        out[leg + "_sell_vol"] = int(round(sell))
+        out[leg + "_net"] = int(round(buy - sell))
+    return out
 
 
 def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
@@ -511,7 +582,8 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
             "legs": legs,
             "strike_table": compute_strike_table(bars, strike_map, selected_strike,
                                                  step, spot, multitrend),
-            "power": power}
+            "power": power, "dex": compute_dex(bars),
+            "dom": compute_dom(bars)}
 
 
 def evaluate_priority_signals(bars, is_sensex, lot_qty):
@@ -926,7 +998,11 @@ def refresh_bars_and_signals():
         sig["pills"] = list()
         pnl = {"net_pts": 0.0, "net_rs": 0.0, "wins": 0, "losses": 0, "open_pts": 0.0, "open_rs": 0.0, "history": list()}
     else:
-        sig["status"] = f"[{idx} {sel}] {sig['status']}"
+        _pfx = f"[{idx} {sel}] "
+        _st = str(sig.get("status", ""))
+        while _st.startswith(_pfx):
+            _st = _st[len(_pfx):].lstrip()
+        sig["status"] = _pfx + _st
 
     z_msg = ""
     zr, zs = float(state.get("zone_res", 0) or 0), float(state.get("zone_sup", 0) or 0)
@@ -1123,28 +1199,39 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
   :root { --bg:#0b1120; --card:#111827; --bar:#1e293b; --txt:#f8fafc; --sub:#94a3b8; --bdr:#1f2937; }
   * { box-sizing:border-box; }
   body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--txt); padding-bottom:24px; transition:background 0.2s,color 0.2s; }
-  .bar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; padding:8px 10px; background:var(--card); border-bottom:1px solid var(--bdr); }
-  input,select,button { padding:6px 7px; border-radius:6px; border:1px solid #334155; background:var(--bar); color:var(--txt); font-weight:700; font-size:12px; }
-  input[type="color"] { padding:2px; width:28px; height:28px; cursor:pointer; }
+  .bar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 10px; min-height:46px; background:var(--card); border-bottom:1px solid var(--bdr); }
+  .bar > * { flex:0 0 auto; } .bar span, .bar label, .bar a { font-size:11px; line-height:30px; white-space:nowrap; }
+  input,select,button { height:30px; padding:0 8px; border-radius:6px; border:1px solid #334155; background:var(--bar); color:var(--txt); font-weight:700; font-size:12px; line-height:28px; vertical-align:middle; }
+  input[type="color"] { padding:2px; width:30px; height:30px; cursor:pointer; }
   input[type="checkbox"] { width:15px; height:15px; cursor:pointer; accent-color:#10b981; }
   input:disabled { opacity:0.35; cursor:not-allowed; }
   button { cursor:pointer; background:#2563eb; border:none; color:#fff; }
-  .mode-strip { padding:7px 12px; font-size:12px; font-weight:800; display:flex; justify-content:space-between; align-items:center; }
-  .banner { margin:8px 10px; padding:12px 14px; border-radius:8px; font-size:15px; font-weight:800; color:#fff; display:flex; flex-wrap:wrap; gap:6px; justify-content:space-between; align-items:center; }
-  .grid { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; padding:0 10px 8px; }
-  @media(min-width:768px){ .grid { grid-template-columns:repeat(5,1fr); } }
-  .kpi { background:var(--card); border:1px solid var(--bdr); border-radius:8px; padding:8px 10px; }
-  .kpi span { font-size:10px; color:var(--sub); display:block; text-transform:uppercase; } .kpi b { font-size:14px; }
-  .box { margin:0 10px 8px; background:var(--card); border:1px solid var(--bdr); border-radius:8px; padding:8px; position:relative; }
+  .mode-strip { padding:7px 12px; min-height:32px; font-size:12px; font-weight:800; display:flex; gap:12px; justify-content:space-between; align-items:center; }
+  #modeLabel { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } #upd { flex:0 0 auto; margin-left:auto; text-align:right; white-space:nowrap; }
+  .banner { margin:8px 10px; padding:10px 14px; min-height:48px; border-radius:8px; font-size:15px; line-height:1.25; font-weight:800; color:#fff; display:flex; flex-wrap:nowrap; gap:14px; justify-content:space-between; align-items:center; }
+  #banner > span:first-child { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #spotTxt { flex:0 0 auto; margin-left:auto; text-align:right; white-space:nowrap; font-size:13px !important; }
+  .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); grid-auto-rows:1fr; align-items:stretch; gap:8px; padding:0 10px 8px; }
+  @media(min-width:768px){ .grid { grid-template-columns:repeat(5,minmax(0,1fr)); } }
+  .kpi { background:var(--card); border:1px solid var(--bdr); border-radius:8px; padding:8px 10px; min-height:54px; display:flex; flex-direction:column; justify-content:center; }
+  .simple-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(118px,1fr)); grid-auto-rows:1fr; align-items:stretch; gap:6px; margin-top:6px; }
+  .simple-card { padding:7px 9px; }
+  .profile-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); align-items:stretch; gap:6px; margin-top:6px; }
+  .profile-card { padding:8px 10px; justify-content:flex-start; }
+  @media(min-width:980px){ .simple-grid { grid-template-columns:repeat(8,minmax(0,1fr)); } .market-card { grid-column:span 2; } }
+  .kpi > span { font-size:10px; line-height:1.2; color:var(--sub); display:block; text-transform:uppercase; margin-bottom:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; } .kpi b { font-size:14px; line-height:1.25; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .box { margin:0 10px 8px; background:var(--card); border:1px solid var(--bdr); border-radius:8px; padding:10px; position:relative; }
   .pill { display:inline-block; padding:4px 8px; border-radius:5px; font-size:11px; font-weight:700; margin:2px; color:#fff; }
   table { width:100%; border-collapse:collapse; font-size:11px; margin-top:4px; }
-  th,td { padding:5px 4px; border-bottom:1px solid var(--bdr); text-align:left; }
+  th,td { padding:6px 8px; border-bottom:1px solid var(--bdr); text-align:left; vertical-align:middle; white-space:nowrap; }
+  #phase1Box table th:nth-child(2), #phase1Box table td:nth-child(2), #phase1Box table th:nth-child(4), #phase1Box table td:nth-child(4), #phase1Box table th:nth-child(6), #phase1Box table td:nth-child(6) { text-align:right; }
+  #phase1Box table th:nth-child(3), #phase1Box table td:nth-child(3), #phase1Box table th:nth-child(5), #phase1Box table td:nth-child(5) { text-align:center; }
   th { color:var(--sub); font-size:10px; }
   #tip { position:fixed; display:none; pointer-events:none; background:rgba(15,23,42,0.95); color:#f8fafc; border:1px solid #38bdf8; border-radius:7px; padding:7px 10px; font-size:11px; line-height:1.45; z-index:999; box-shadow:0 6px 18px rgba(0,0,0,0.45); }
   #authOverlay { position:fixed; inset:0; background:rgba(2,6,23,0.94); z-index:9999; display:flex; align-items:center; justify-content:center; padding:16px; }
   .authCard { background:#111827; border:1px solid #334155; border-radius:12px; padding:22px; max-width:360px; width:100%; text-align:center; }
-  .authCard input { width:100%; margin:8px 0; padding:10px; font-size:13px; }
-  .authCard button { width:100%; padding:10px; margin-top:6px; font-size:13px; background:#10b981; color:#06281e; }
+  .authCard input { width:100%; height:auto; margin:8px 0; padding:10px; font-size:13px; }
+  .authCard button { width:100%; height:auto; padding:10px; margin-top:6px; font-size:13px; background:#10b981; color:#06281e; }
 </style></head><body>
 <div id="authOverlay">
   <div class="authCard">
@@ -1205,17 +1292,21 @@ HTML += '<div class="kpi"><span>CALL LTP / CE ORB MID</span><b id="ceKpi" style=
 HTML += '<div class="kpi"><span>PUT LTP / PE ORB MID</span><b id="peKpi" style="color:#f43f5e">0.00 / 0.00</b></div></div>'
 # Phase 2 simple view: header cards + strike table + power (approx, display only)
 HTML += '<div class="box" id="phase1Box"><b style="font-size:11px;color:var(--sub)">SIMPLE VIEW - POC / TLOC / TREND / POWER (APPROX):</b>'
-HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">'
+HTML += '<div class="simple-grid">'
 for _lbl, _id, _col in [("Call Last Close","callLast","#14b8a6"),("Put Last Close","putLast","#f43f5e"),
                         ("CALL POC","callPoc","#10b981"),("PUT POC","putPoc","#ef4444"),
                         ("STRADDLE TLOC","strTloc","#f59e0b")]:
-    HTML += '<div class="kpi" style="flex:1;min-width:105px"><span>' + _lbl + '</span><b id="' + _id + '" style="color:' + _col + ';font-size:17px">0.00</b></div>'
-HTML += '<div class="kpi" style="flex:1;min-width:105px"><span>MultiTrend</span><b id="mtLbl" style="font-size:15px">NEUTRAL</b></div>'
-HTML += '<div class="kpi" style="flex:1.4;min-width:150px"><span>Market Trend</span><b style="font-size:15px"><span id="mktLbl">NEUTRAL</span> <span id="mktConf" style="font-size:11px;color:var(--sub)">50%</span></b>'
-HTML += '<span style="font-size:11px;font-weight:800">CE <span id="ceDots">RRRRR</span> <span id="ceGR">0G/5R</span> &nbsp; PE <span id="peDots">RRRRR</span> <span id="peGR">0G/5R</span></span></div></div>'
+    HTML += '<div class="kpi simple-card"><span>' + _lbl + '</span><b id="' + _id + '" style="color:' + _col + ';font-size:16px">0.00</b></div>'
+HTML += '<div class="kpi simple-card"><span>MultiTrend</span><b id="mtLbl" style="font-size:15px">NEUTRAL</b></div>'
+HTML += '<div class="kpi simple-card market-card"><span>Market Trend</span><b style="font-size:15px;white-space:nowrap"><span id="mktLbl" style="display:inline">NEUTRAL</span> <span id="mktConf" style="display:inline;font-size:11px;color:var(--sub)">50%</span></b>'
+HTML += '<div style="font-size:11px;font-weight:800;white-space:nowrap">CE <span id="ceDots" style="display:inline">RRRRR</span> <span id="ceGR" style="display:inline">0G/5R</span> &nbsp; PE <span id="peDots" style="display:inline">RRRRR</span> <span id="peGR" style="display:inline">0G/5R</span></div></div></div>'
 HTML += '<div style="font-size:11px;font-weight:800;margin-top:6px">STR <span id="strVal">0.00</span> (<span id="strTrend">FLAT</span>, <span id="strRaise">NONE</span>) &nbsp;|&nbsp; Call Power <span id="callPow">0</span> &nbsp; Put Power <span id="putPow">0</span> &nbsp; <span id="powSent">Neutral</span></div>'
 HTML += '<div id="powHist" style="font-size:10px;color:var(--sub);margin-top:2px"></div>'
 HTML += '<table style="margin-top:6px"><thead><tr><th>Strike</th><th>CE LTP</th><th>CE Trend</th><th>PE LTP</th><th>PE Trend</th><th>Meter</th></tr></thead><tbody id="strikeBody"></tbody></table>'
+HTML += '<div class="profile-grid">'
+HTML += '<div class="kpi profile-card"><span>DEX Profile CE (approx, volume profile)</span><div id="dexCe" style="font-size:11px"></div></div>'
+HTML += '<div class="kpi profile-card"><span>DEX Profile PE (approx, volume profile)</span><div id="dexPe" style="font-size:11px"></div></div>'
+HTML += '<div class="kpi profile-card"><span id="domLbl" style="text-transform:none">DOM (approx, 15m candle volume split)</span><div id="domBox" style="font-size:11px"></div></div></div>'
 HTML += '<div id="mktVotes" style="font-size:10px;color:var(--sub);margin-top:4px"></div></div>'
 HTML += '<div class="box" style="overflow-x:auto" id="scrollWrap"><canvas id="cv" height="270"></canvas>'
 HTML += '<div id="tsPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
@@ -1640,7 +1731,7 @@ HTML += """
     sb.style.background = scalpOn ? '#059669' : '#7e22ce';
 
     const b = document.getElementById('banner');
-    b.style.background = d.sig.bg; b.firstElementChild.innerText = d.sig.status;
+    b.style.background = d.sig.bg; b.firstElementChild.innerText = String(d.sig.status||'').replace(/^(\\[[^\\]]+\\])(?:\\s+\\[[^\\]]+\\])+/, '$1');
     if(d.sig.status !== lastStatus){
       if(d.sig.status.includes('BUY')) beep(980, 0.25);
       else if(lastStatus.includes('BUY')) beep(440, 0.25);
@@ -1713,6 +1804,14 @@ HTML += """
     document.getElementById('powSent').innerText = pw.sentiment || 'Neutral';
     document.getElementById('powHist').innerText = (pw.history||new Array()).map(h=>h.time+' CE '+fmtPow(h.call_power)+' / PE '+fmtPow(h.put_power)+' '+h.sentiment).join('  |  ');
     document.getElementById('strikeBody').innerHTML = (ph.strike_table||new Array()).map(r=>'<tr'+(r.selected?' style="font-weight:800"':'')+'><td>'+r.strike+(r.selected?' *':'')+'</td><td>'+(r.ce_ltp||0).toFixed(2)+'</td><td>'+dotHtml(r.ce_dots)+'</td><td>'+(r.pe_ltp||0).toFixed(2)+'</td><td>'+dotHtml(r.pe_dots)+'</td><td>'+(r.meter||0).toFixed(2)+'</td></tr>').join('');
+    const dexRows = (rows,col) => (rows||new Array()).map(r=>'<div style="display:flex;align-items:center;gap:6px"><span style="width:52px;text-align:right">'+(r.price||0).toFixed(2)+'</span><span style="flex:1;background:var(--bar);height:9px;border-radius:3px"><span style="display:block;height:9px;border-radius:3px;background:'+col+';width:'+Math.min(100,(r.pct||0)*3)+'%"></span></span><span style="width:86px">'+fmtPow(r.volume)+' ('+(r.pct||0)+'%)</span></div>').join('') || '<div style="color:var(--sub)">No data</div>';
+    const dx = ph.dex || {};
+    document.getElementById('dexCe').innerHTML = dexRows(dx.ce,'#14b8a6') + '<div style="color:var(--sub);margin-top:2px">POC '+(dx.ce_poc||0).toFixed(2)+' | Total Vol '+fmtPow(dx.ce_total_vol)+'</div>';
+    document.getElementById('dexPe').innerHTML = dexRows(dx.pe,'#f43f5e') + '<div style="color:var(--sub);margin-top:2px">POC '+(dx.pe_poc||0).toFixed(2)+' | Total Vol '+fmtPow(dx.pe_total_vol)+' | Net CE-PE '+fmtPow(dx.net)+'</div>';
+    const dm = ph.dom || {};
+    document.getElementById('domLbl').innerText = dm.label || 'DOM (approx, 15m candle volume split)';
+    const domRow = (lbl,buy,sell) => { const tot=(buy||0)+(sell||0); const bp=tot?Math.round(100*(buy||0)/tot):50; return '<div style="margin-top:3px"><b>'+lbl+'</b> Buy '+fmtPow(buy)+' / Sell '+fmtPow(sell)+' (Net '+fmtPow((buy||0)-(sell||0))+')</div><div style="display:flex;height:9px;border-radius:3px;overflow:hidden;background:#ef4444"><span style="display:block;height:9px;background:#10b981;width:'+bp+'%"></span></div>'; };
+    document.getElementById('domBox').innerHTML = domRow('CE',dm.ce_buy_vol,dm.ce_sell_vol) + domRow('PE',dm.pe_buy_vol,dm.pe_sell_vol) + '<div style="color:var(--sub);margin-top:2px">Last '+(dm.bars||0)+' candles, direction split - not real depth</div>';
     draw(d);
   }catch(e){}
 }
