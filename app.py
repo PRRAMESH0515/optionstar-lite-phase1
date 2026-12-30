@@ -91,6 +91,9 @@ state = {
         "strike_table": list(),
         "power": {"call_power": 0, "put_power": 0, "sentiment": "Neutral",
                   "history": list()},
+        "cvd": {"ce": 0, "pe": 0, "ce_change_5": 0, "pe_change_5": 0,
+                "ce_colour": "red", "pe_colour": "red",
+                "ce_trend": "FLAT", "pe_trend": "FLAT"},
         # Phase 3 (additive): DEX volume profile + DOM approx.
         "dex": {"ce": list(), "pe": list(), "ce_poc": 0.0, "pe_poc": 0.0,
                 "ce_total_vol": 0, "pe_total_vol": 0, "net": 0},
@@ -159,27 +162,79 @@ def place_dhan_mkt(txn, sec_id, qty, exch_str, prod_mode, label):
 # be unit-tested with synthetic bars.
 # ============================================================================
 
+def _volume_profile_bins(bars, leg):
+    """Volume-by-price bins (0.5 pt) for one leg, footprint-style approx.
+
+    Footprint/OptionStar POC uses actual traded price levels inside the
+    candle (30 Dec PUT footprint: heaviest level ~123-124, matching
+    OptionStar PUT POC 123, while close-only binning gave 108). We only
+    have 1-min OHLCV, so each candle's volume is distributed across its
+    low-high range in 0.5-pt bins, weighted toward an anchor price
+    (0.5*close + 0.5*typical price) with a triangular falloff across the
+    range: w(bin) = max(0.05, 1 - |bin-anchor| / max(range, 1.0)).
+    A flat/small-range candle puts (almost) all volume at its price.
+    This is an approximation of tick-level footprint, not exact.
+    Returns (bins dict, total_volume).
+    """
+    if leg == "ce":
+        hk, lk, ck, vk = "ch", "cl", "cc", "cv"
+    else:
+        hk, lk, ck, vk = "ph", "pl", "pc", "pv"
+    bins = dict(); total = 0.0
+    for b in bars or []:
+        close = float(b.get(ck, 0.0) or 0.0)
+        if close <= 0:
+            continue
+        high = float(b.get(hk, close) or close)
+        low = float(b.get(lk, close) or close)
+        if high < low:
+            high, low = low, high
+        vol = max(float(b.get(vk, 0) or 0), 0.0)
+        if vol <= 0:
+            vol = 1.0
+        typical = (high + low + close) / 3.0
+        anchor = 0.5 * close + 0.5 * typical
+        rng = max(high - low, 0.0)
+        lo_bin = round(low * 2.0) / 2.0
+        hi_bin = round(high * 2.0) / 2.0
+        if hi_bin <= lo_bin or rng < 0.5:
+            bin_px = round(anchor * 2.0) / 2.0
+            bins[bin_px] = bins.get(bin_px, 0.0) + vol
+        else:
+            weights = []
+            px = lo_bin
+            while px <= hi_bin + 1e-9:
+                w = max(0.05, 1.0 - abs(px - anchor) / max(rng, 1.0))
+                weights.append((round(px, 2), w))
+                px += 0.5
+            wsum = sum(w for _, w in weights) or 1.0
+            for px, w in weights:
+                bins[px] = bins.get(px, 0.0) + vol * w / wsum
+        total += vol
+    return bins, total
+
+
 def _leg_vwap_poc(bars, leg):
     """Session VWAP (typical price) and volume POC for one leg ('ce'/'pe').
 
-    Mirrors the VWAP/POC maths already used in evaluate_priority_signals so
-    Phase 1 numbers stay consistent with the existing signal engine.
+    POC now uses price-level distribution across each candle's range
+    (see _volume_profile_bins) instead of close-only binning, to track
+    footprint/OptionStar POC (e.g. PUT ~123, not 108, on 30 Dec).
+    VWAP maths unchanged.
     """
     if leg == "ce":
         hk, lk, ck, vk = "ch", "cl", "cc", "cv"
     else:
         hk, lk, ck, vk = "ph", "pl", "pc", "pv"
     sum_pv = sum_v = 0.0
-    bins = dict()
-    for b in bars:
+    for b in bars or []:
         vol = max(float(b.get(vk, 1.0) or 1.0), 1.0)
         close = float(b.get(ck, 0.0) or 0.0)
         typical = (float(b.get(hk, close) or close) + float(b.get(lk, close) or close) + close) / 3.0
         sum_pv += typical * vol
         sum_v += vol
-        bin_px = round(close * 2.0) / 2.0
-        bins[bin_px] = bins.get(bin_px, 0.0) + vol
     vwap = (sum_pv / sum_v) if sum_v > 0 else 0.0
+    bins, _ = _volume_profile_bins(bars, leg)
     poc = max(bins, key=bins.get) if bins else 0.0
     return vwap, poc
 
@@ -442,9 +497,13 @@ def _signed_delta(bars, leg):
     Power also aggregates other strikes/weights, so compare sign,
     sentiment and direction of change, not exact magnitude/scale.
     """
+    return _signed_delta_series(bars, leg)[-1] if bars else 0
+
+def _signed_delta_series(bars, leg):
+    """Cumulative signed-delta (CVD) value after each bar."""
     ok, hk, lk, ck, vk = (("co","ch","cl","cc","cv") if leg=="ce"
                           else ("po","ph","pl","pc","pv"))
-    total = 0.0; prev_close = None
+    total = 0.0; prev_close = None; series = []
     for b in bars or []:
         o,c = float(b.get(ok,0) or 0), float(b.get(ck,0) or 0)
         h,l = float(b.get(hk,c) or c), float(b.get(lk,c) or c)
@@ -458,7 +517,38 @@ def _signed_delta(bars, leg):
         weight = 0.5 + 0.5*(abs(c-o)/rng if rng > 0 else 0.0)
         total += sign * weight * vol
         if c > 0: prev_close = c
-    return int(round(total))
+        series.append(int(round(total)))
+    return series or [0]
+
+def compute_cvd(bars):
+    """CE/PE CVD (Cumulative Volume Delta), session cumulative.
+
+    Same signed candle delta as Power (close vs open sign, flat =
+    tick rule vs previous close, weight 0.5+0.5*|body|/range), shown
+    as its own line so flow can be read directly: CVD rising = buyers
+    aggressive in that leg, falling = sellers aggressive. 30 Dec
+    TradingCharts check: PUT CVD turned positive/rising after 11:00
+    while CALL CVD went negative, matching Put Buyers Strong Power.
+    change_5 = CVD now minus CVD 5 bars ago (last-5-minute flow).
+    Colour: green if CVD >= 0 else red. Approx vs tick CVD (candle
+    sign/weight), selected strike only.
+    """
+    if not bars:
+        return {"ce": 0, "pe": 0, "ce_change_5": 0, "pe_change_5": 0,
+                "ce_colour": "red", "pe_colour": "red",
+                "ce_trend": "FLAT", "pe_trend": "FLAT",
+                "method": "signed candle volume delta, selected strike (approx)"}
+    out = {"method": "signed candle volume delta, selected strike (approx)"}
+    for leg in ("ce", "pe"):
+        series = _signed_delta_series(bars, leg)
+        now = series[-1]
+        ago = series[-6] if len(series) > 5 else 0
+        change = now - ago
+        out[leg] = now
+        out[leg + "_change_5"] = change
+        out[leg + "_colour"] = "green" if now >= 0 else "red"
+        out[leg + "_trend"] = "RISING" if change > 0 else ("FALLING" if change < 0 else "FLAT")
+    return out
 
 def compute_power(bars):
     """Live CE/PE Power = cumulative signed volume delta (approx).
@@ -651,26 +741,18 @@ def compute_strike_table(bars, strike_map, selected_strike, step, spot,
 def compute_dex(bars, top_n=8):
     """DEX Profile approx: session volume-by-price per leg.
 
-    Bins each 1-min bar close to nearest 0.5 pt (same binning as POC),
-    sums leg volume per bin, keeps top_n bins by volume, sorted by
-    price descending for display. pct = share of leg total volume.
-    net = CE total vol - PE total vol (approx dominance, not order flow).
+    Uses the same price-level distribution as POC
+    (_volume_profile_bins: volume spread across each candle's
+    low-high range, weighted toward close/typical), top_n bins by
+    volume, sorted by price descending. pct = share of leg total.
+    net = CE total vol - PE total vol (approx dominance).
     """
     out = {"ce": list(), "pe": list(), "ce_poc": 0.0, "pe_poc": 0.0,
            "ce_total_vol": 0, "pe_total_vol": 0, "net": 0}
     if not bars:
         return out
-    for leg, ck, vk in (("ce", "cc", "cv"), ("pe", "pc", "pv")):
-        bins = dict()
-        total = 0.0
-        for b in bars:
-            close = float(b.get(ck, 0.0) or 0.0)
-            if close <= 0:
-                continue
-            vol = max(float(b.get(vk, 0) or 0), 0.0)
-            bin_px = round(close * 2.0) / 2.0
-            bins[bin_px] = bins.get(bin_px, 0.0) + vol
-            total += vol
+    for leg in ("ce", "pe"):
+        bins, total = _volume_profile_bins(bars, leg)
         top = sorted(bins.items(), key=lambda kv: kv[1], reverse=True)[:top_n]
         rows = [{"price": round(px, 2), "volume": int(round(vol)),
                  "pct": round(100.0 * vol / total, 1) if total > 0 else 0.0}
@@ -771,7 +853,7 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
             "ce_last":legs["ce_last"],"pe_last":legs["pe_last"],
             "ce_poc":legs["ce_poc"],"pe_poc":legs["pe_poc"],
             "ce_vwap":legs["ce_vwap"],"pe_vwap":legs["pe_vwap"],"legs":legs,
-            "strike_table":strike_table,"power":power,
+            "strike_table":strike_table,"power":power,"cvd":compute_cvd(bars),
             "dex":compute_dex(bars),"dom":compute_dom(bars)}
 
 def profit_trail_sl(entry_px, peak_px):
@@ -1585,6 +1667,7 @@ HTML += '<div id="dirBig" style="font-size:26px;font-weight:900;text-align:cente
 HTML += '<div id="riskLine" style="font-size:11px;font-weight:800;text-align:center;color:var(--sub)"></div>'
 HTML += '<div style="font-size:11px;font-weight:800;margin-top:6px">STR-zero <span id="strZero">0.00</span> &nbsp;|&nbsp; STR <span id="strVal">0.00</span> (<span id="strTrend">FLAT</span>, <span id="strRaise">NONE</span>) &nbsp;|&nbsp; Call Power <span id="callPow">0</span> &nbsp; Put Power <span id="putPow">0</span> &nbsp; <span id="powSent">Neutral</span></div>'
 HTML += '<div id="powHist" style="font-size:10px;color:var(--sub);margin-top:2px"></div>'
+HTML += '<div style="font-size:11px;font-weight:800;margin-top:4px">CVD CE <span id="cvdCe">0</span> <span id="cvdCeCh" style="color:var(--sub);font-weight:600"></span> &nbsp;|&nbsp; CVD PE <span id="cvdPe">0</span> <span id="cvdPeCh" style="color:var(--sub);font-weight:600"></span></div>'
 HTML += '<table style="margin-top:6px"><thead><tr><th>Strike</th><th>CE LTP / Sellers SL</th><th>CE Trend</th><th>PE LTP / Sellers SL</th><th>PE Trend</th><th>Meter</th></tr></thead><tbody id="strikeBody"></tbody></table>'
 HTML += '<div class="profile-grid">'
 HTML += '<div class="kpi profile-card"><span>DEX Profile CE (approx, volume profile)</span><div id="dexCe" style="font-size:11px"></div></div>'
@@ -2109,6 +2192,12 @@ HTML += """
     ppEl.innerText = fmtPow(pw.put_power); ppEl.style.color = (pw.put_power||0)>=0 ? '#10b981' : '#ef4444';
     document.getElementById('powSent').innerText = pw.sentiment || 'Neutral';
     document.getElementById('powHist').innerText = (pw.history||new Array()).map(h=>h.time+' CE '+fmtPow(h.call_power)+' / PE '+fmtPow(h.put_power)+' '+h.sentiment).join('  |  ');
+    const cvd = ph.cvd || {};
+    const cvdCeEl=document.getElementById('cvdCe'), cvdPeEl=document.getElementById('cvdPe');
+    cvdCeEl.innerText=fmtPow(cvd.ce); cvdCeEl.style.color=(cvd.ce||0)>=0?'#10b981':'#ef4444';
+    cvdPeEl.innerText=fmtPow(cvd.pe); cvdPeEl.style.color=(cvd.pe||0)>=0?'#10b981':'#ef4444';
+    document.getElementById('cvdCeCh').innerText='(5m '+((cvd.ce_change_5||0)>=0?'+':'')+fmtPow(cvd.ce_change_5)+' '+(cvd.ce_trend||'FLAT')+')';
+    document.getElementById('cvdPeCh').innerText='(5m '+((cvd.pe_change_5||0)>=0?'+':'')+fmtPow(cvd.pe_change_5)+' '+(cvd.pe_trend||'FLAT')+')';
     document.getElementById('strikeBody').innerHTML = (ph.strike_table||new Array()).map(r=>'<tr'+(r.selected?' style="font-weight:800"':'')+'><td>'+r.strike+(r.selected?' *':'')+'</td><td style="color:'+(r.ce_colour==='green'?'#10b981':'#ef4444')+'">'+(r.ce_ltp||0).toFixed(2)+' / '+(r.ce_sellers_sl||0).toFixed(2)+' '+(r.ce_arrow||'')+'</td><td>'+dotHtml(r.ce_dots)+'</td><td style="color:'+(r.pe_colour==='green'?'#10b981':'#ef4444')+'">'+(r.pe_ltp||0).toFixed(2)+' / '+(r.pe_sellers_sl||0).toFixed(2)+' '+(r.pe_arrow||'')+'</td><td>'+dotHtml(r.pe_dots)+'</td><td>'+(r.meter||0).toFixed(2)+'</td></tr>').join('');
     const dirEl=document.getElementById('dirBig'); dirEl.innerText=ph.direction||'WAIT';
     dirEl.style.color=(ph.direction||'').startsWith('CALL')?'#10b981':((ph.direction||'').startsWith('PUT')?'#ef4444':'#94a3b8');
