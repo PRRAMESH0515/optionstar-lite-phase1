@@ -99,6 +99,11 @@ state = {
         "cvd_alert": {"active": False, "id": "", "leg": "", "direction": "",
                       "message": "", "time": "", "value": 0, "prev_value": 0,
                       "ce": None, "pe": None},
+        "retest_alert": {"active": False, "id": "", "leg": "", "kind": "",
+                         "level": 0.0, "ltp": 0.0, "distance_pts": 0.0,
+                         "distance_pct": 0.0, "threshold_pts": 0.0,
+                         "side": "", "colour": "", "message": "",
+                         "time": "", "alerts": list()},
         # Phase 3 (additive): DEX volume profile + DOM approx.
         "dex": {"ce": list(), "pe": list(), "ce_poc": 0.0, "pe_poc": 0.0,
                 "ce_total_vol": 0, "pe_total_vol": 0, "net": 0},
@@ -788,6 +793,72 @@ def compute_cvd_alert(bars):
                 "ce": latest.get("ce"), "pe": latest.get("pe")})
     return out
 
+def compute_retest_alert(legs, minute=""):
+    """POC/VWAP retest flash (Ramesh 30 Dec): CE or PE LTP within
+    max(3 pts, 2% of level) of its POC or VWAP -> top blinking banner,
+    e.g. "PUT approaching POC 123.00 retest". CALL = green, PUT = red.
+    Closest level (distance / band) wins the banner; all near levels
+    are kept in `alerts`. No-spam: the id is stable inside each
+    5-minute clock bucket for the same leg+kind+level (rounded), so a
+    dismissed banner does not re-flash on every poll, and only a new
+    5-minute bucket (or a different level) can alert again."""
+    empty = {"active": False, "id": "", "leg": "", "kind": "",
+             "level": 0.0, "ltp": 0.0, "distance_pts": 0.0,
+             "distance_pct": 0.0, "threshold_pts": 0.0, "side": "",
+             "colour": "", "message": "", "time": str(minute or ""),
+             "alerts": list()}
+    legs = legs or {}
+    names = {"ce": "CALL", "pe": "PUT"}
+    colours = {"ce": "green", "pe": "red"}
+    icons = {"ce": "🟢", "pe": "🔴"}
+    # 5-minute bucket from HH:MM (fallback: whole minute string).
+    bucket = str(minute or "")
+    try:
+        _h, _m = str(minute).split(":")[:2]
+        bucket = "%s:%02d" % (_h, (int(_m) // 5) * 5)
+    except Exception:
+        pass
+    alerts = []
+    for leg in ("ce", "pe"):
+        ltp = float(legs.get(leg + "_last", 0) or 0)
+        if ltp <= 0:
+            continue
+        for kind in ("poc", "vwap"):
+            level = float(legs.get(leg + "_" + kind, 0) or 0)
+            if level <= 0:
+                continue
+            threshold = max(3.0, level * 0.02)
+            distance = abs(ltp - level)
+            if distance > threshold:
+                continue
+            side = "above" if ltp >= level else "below"
+            alerts.append({
+                "leg": leg, "kind": kind.upper(),
+                "level": round(level, 2), "ltp": round(ltp, 2),
+                "distance_pts": round(distance, 2),
+                "distance_pct": round(distance / level * 100.0, 2),
+                "threshold_pts": round(threshold, 2),
+                "side": side, "colour": colours[leg],
+                "ratio": distance / threshold if threshold else 1.0,
+                "id": "%s-%s-%d-%s" % (leg, kind, round(level), bucket),
+                "message": "%s %s approaching %s %.2f retest · LTP %.2f (%.2f pts %s)"
+                           % (icons[leg], names[leg], kind.upper(), level,
+                              ltp, distance, side),
+            })
+    if not alerts:
+        return empty
+    alerts.sort(key=lambda a: a["ratio"])
+    top = alerts[0]
+    out = dict(empty)
+    out.update({"active": True, "id": top["id"], "leg": top["leg"],
+                "kind": top["kind"], "level": top["level"],
+                "ltp": top["ltp"], "distance_pts": top["distance_pts"],
+                "distance_pct": top["distance_pct"],
+                "threshold_pts": top["threshold_pts"], "side": top["side"],
+                "colour": top["colour"], "message": top["message"],
+                "alerts": alerts})
+    return out
+
 def compute_power(bars):
     """Live CE/PE Power = cumulative signed volume delta (approx).
 
@@ -1142,7 +1213,9 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
             "ce_poc":legs["ce_poc"],"pe_poc":legs["pe_poc"],
             "ce_vwap":legs["ce_vwap"],"pe_vwap":legs["pe_vwap"],"legs":legs,
             "strike_table":strike_table,"power":power,"cvd":_cvd,
-            "cvd_alert":_cvd_alert,"poc_method":poc_method,
+            "cvd_alert":_cvd_alert,
+            "retest_alert":compute_retest_alert(legs, minute),
+            "poc_method":poc_method,
             "tick_profile":{l:{"poc":tick_profile[l]["poc"],"ticks":tick_profile[l]["ticks"],"raw_total":int(tick_profile[l]["raw_total"]),"ready":bool(_tick_ready_map.get(l))} for l in ("ce","pe")} if tick_profile else {},
             "dex":_dex,"dom":compute_dom(bars)}
 
@@ -1945,6 +2018,10 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
   @keyframes cvdBlinkGreen { 0%,100% { background:#065f46; } 50% { background:#10b981; } }
   @keyframes cvdBlinkRed { 0%,100% { background:#991b1b; } 50% { background:#ef4444; } }
   #cvdAlert button { height:26px; padding:0 10px; background:rgba(0,0,0,0.35); border:1px solid rgba(255,255,255,0.6); border-radius:6px; color:#fff; font-size:12px; font-weight:800; cursor:pointer; flex:0 0 auto; }
+  #retestAlert { display:none; position:sticky; top:0; z-index:899; padding:10px 12px; font-size:16px; font-weight:900; text-align:center; color:#fff; align-items:center; justify-content:center; gap:12px; }
+  #retestAlert.green { background:#065f46; animation:cvdBlinkGreen 1s step-start infinite; }
+  #retestAlert.red { background:#991b1b; animation:cvdBlinkRed 1s step-start infinite; }
+  #retestAlert button { height:26px; padding:0 10px; background:rgba(0,0,0,0.35); border:1px solid rgba(255,255,255,0.6); border-radius:6px; color:#fff; font-size:12px; font-weight:800; cursor:pointer; flex:0 0 auto; }
   #modeLabel { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } #upd { flex:0 0 auto; margin-left:auto; text-align:right; white-space:nowrap; }
   .banner { margin:8px 10px; padding:10px 14px; min-height:48px; border-radius:8px; font-size:15px; line-height:1.25; font-weight:800; color:#fff; display:flex; flex-wrap:nowrap; gap:14px; justify-content:space-between; align-items:center; }
   #banner > span:first-child { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -1989,6 +2066,7 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
 """
 HTML += '<div id="tip"></div>'
 HTML += '<div id="cvdAlert"><span id="cvdAlertTxt"></span><button onclick="dismissCvdAlert()">✕ Dismiss</button></div>'
+HTML += '<div id="retestAlert"><span id="retestAlertTxt"></span><button onclick="dismissRetestAlert()">✕ Dismiss</button></div>'
 HTML += '<div id="modeStrip" class="mode-strip" style="background:#1e3a8a;color:#dbeafe">'
 HTML += '<span id="modeLabel">PAPER TRADE MODE - SIMULATED P&L ONLY (NO REAL ORDERS)</span>'
 HTML += '<span id="upd" style="font-size:10px"></span></div>'
@@ -2080,6 +2158,12 @@ function dismissCvdAlert(){
   cvdDismissedId = cvdAlertId;
   try{ localStorage.setItem('ot_cvd_dismissed', cvdDismissedId); }catch(e){}
   document.getElementById('cvdAlert').style.display = 'none';
+}
+let retestAlertId = "", retestDismissedId = localStorage.getItem('ot_retest_dismissed') || "";
+function dismissRetestAlert(){
+  retestDismissedId = retestAlertId;
+  try{ localStorage.setItem('ot_retest_dismissed', retestDismissedId); }catch(e){}
+  document.getElementById('retestAlert').style.display = 'none';
 }
 let chartMode = "line", showTs = true, pxPerBar = 10, autoFollow = true, pulsePhase = 0;
 
@@ -2639,6 +2723,16 @@ HTML += """
       caEl.style.display = 'flex';
     } else {
       caEl.style.display = 'none';
+    }
+    const ra = ph.retest_alert || {};
+    const raEl = document.getElementById('retestAlert');
+    if(ra.active && ra.id && ra.id !== retestDismissedId){
+      retestAlertId = ra.id;
+      document.getElementById('retestAlertTxt').innerText = ra.message || '';
+      raEl.className = ra.colour === 'green' ? 'green' : 'red';
+      raEl.style.display = 'flex';
+    } else {
+      raEl.style.display = 'none';
     }
     document.getElementById('strikeBody').innerHTML = (ph.strike_table||new Array()).map(r=>'<tr'+(r.selected?' style="font-weight:800"':'')+'><td>'+r.strike+(r.selected?' *':'')+'</td><td><span style="color:'+((r.ce_ltp_colour||r.ce_colour)==='green'?'#10b981':'#ef4444')+'"><b>'+(r.ce_ltp||0).toFixed(2)+' '+(r.ce_arrow_vs_open||r.ce_arrow||'')+'</b></span> / <span style="color:'+(r.ce_colour==='green'?'#10b981':'#ef4444')+'">'+(r.ce_sellers_sl||0).toFixed(2)+' '+(r.ce_arrow||'')+'</span></td><td>'+dotHtml(r.ce_dots)+'</td><td><span style="color:'+((r.pe_ltp_colour||r.pe_colour)==='green'?'#10b981':'#ef4444')+'"><b>'+(r.pe_ltp||0).toFixed(2)+' '+(r.pe_arrow_vs_open||r.pe_arrow||'')+'</b></span> / <span style="color:'+(r.pe_colour==='green'?'#10b981':'#ef4444')+'">'+(r.pe_sellers_sl||0).toFixed(2)+' '+(r.pe_arrow||'')+'</span></td><td>'+dotHtml(r.pe_dots)+'</td><td>'+(r.meter||0).toFixed(2)+'</td></tr>').join('');
     const dirEl=document.getElementById('dirBig'); dirEl.innerText=ph.direction||'WAIT';
