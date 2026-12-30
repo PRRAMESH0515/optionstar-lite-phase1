@@ -61,6 +61,7 @@ state = {
     "order_logs": list(),
     "last_update": "Paste Dhan Token & Click Connect",
     "ce_ltp": 0.0, "pe_ltp": 0.0, "ce_open": 0.0, "pe_open": 0.0, "ce_ltp_colour": "red", "pe_ltp_colour": "red",
+    "ui_config": {"show_dex": True, "show_dom": True},
     "chart": list(),
     "pnl": {
         "net_pts": 0.0, "net_rs": 0.0, "wins": 0, "losses": 0,
@@ -473,7 +474,7 @@ def compute_market_trend(bars, multitrend, straddle, spot=0.0,
 
 
 # --- Phase 2 simple view helpers (display/state only, approximations) ---
-_power_history = list()  # last 5 minute snapshots, in-memory only
+_power_history = list()  # last 10 minute snapshots, in-memory only
 
 
 def _sentiment(call_power, put_power):
@@ -638,6 +639,8 @@ def compute_msv(bars, strike_map, selected_strike, step, spot, multitrend):
         ce_dist=(ce_ltp-ce_sl)/ce_sl if ce_sl>0 else 0.0
         pe_dist=(pe_ltp-pe_sl)/pe_sl if pe_sl>0 else 0.0
         ce_green=ce_ltp>=ce_sl>0; pe_green=pe_ltp>=pe_sl>0
+        ce_open=float(bars[0].get("co",0) or 0) if st==int(selected_strike) else float(legs.get("ce_open",0) or 0)
+        pe_open=float(bars[0].get("po",0) or 0) if st==int(selected_strike) else float(legs.get("pe_open",0) or 0)
         _w=3.0 if st==int(selected_strike) else (1.0 if abs(st-int(selected_strike))==int(step or 50) else 0.5)
         ce_score+=_w*(ce_dist+(0.25 if ce_green else -0.25))
         pe_score+=_w*(pe_dist+(0.25 if pe_green else -0.25))
@@ -645,6 +648,11 @@ def compute_msv(bars, strike_map, selected_strike, step, spot, multitrend):
             "ce_sellers_sl":round(ce_sl,2),"pe_sellers_sl":round(pe_sl,2),
             "ce_colour":"green" if ce_green else "red","pe_colour":"green" if pe_green else "red",
             "ce_arrow":"▲" if ce_green else "▼","pe_arrow":"▲" if pe_green else "▼",
+            "ce_open":round(ce_open,2),"pe_open":round(pe_open,2),
+            "ce_ltp_colour":("green" if ce_open>ce_ltp else "red") if ce_open else ("green" if ce_green else "red"),
+            "pe_ltp_colour":("green" if pe_open>pe_ltp else "red") if pe_open else ("green" if pe_green else "red"),
+            "ce_arrow_vs_open":("▼" if ce_open>ce_ltp else "▲") if ce_open else ("▲" if ce_green else "▼"),
+            "pe_arrow_vs_open":("▼" if pe_open>pe_ltp else "▲") if pe_open else ("▲" if pe_green else "▼"),
             "ce_dots":"GGG" if ce_green else "RRR","pe_dots":"GGG" if pe_green else "RRR",
             "meter":round(abs(ce_ltp-pe_ltp),2),"selected":st==int(selected_strike)})
     diff=ce_score-pe_score
@@ -819,8 +827,17 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
                      {"name":"MSV PE score","vote":-msv["pe_score"],"detail":"Sellers SL colour/value aggregate"}]}
     ce_vwap, ce_poc = _leg_vwap_poc(bars, "ce")
     pe_vwap, pe_poc = _leg_vwap_poc(bars, "pe")
-    legs = {"ce_last": round(float(bars[-1].get("cc", 0.0) or 0.0), 2) if bars else 0.0,
-            "pe_last": round(float(bars[-1].get("pc", 0.0) or 0.0), 2) if bars else 0.0,
+    _ce_open=float(bars[0].get("co",0) or 0) if bars else 0.0
+    _pe_open=float(bars[0].get("po",0) or 0) if bars else 0.0
+    _ce_last=float(bars[-1].get("cc",0) or 0) if bars else 0.0
+    _pe_last=float(bars[-1].get("pc",0) or 0) if bars else 0.0
+    # Ramesh colour rule: opening price > LTP = GREEN (▼), else RED (▲)
+    legs = {"ce_last": round(_ce_last,2), "pe_last": round(_pe_last,2),
+            "ce_open": round(_ce_open,2), "pe_open": round(_pe_open,2),
+            "ce_ltp_colour": "green" if _ce_open>_ce_last else "red",
+            "pe_ltp_colour": "green" if _pe_open>_pe_last else "red",
+            "ce_arrow_vs_open": "▼" if _ce_open>_ce_last else "▲",
+            "pe_arrow_vs_open": "▼" if _pe_open>_pe_last else "▲",
             "ce_poc": round(ce_poc, 2), "pe_poc": round(pe_poc, 2),
             "ce_vwap": round(ce_vwap, 2), "pe_vwap": round(pe_vwap, 2)}
     power = compute_power(bars)
@@ -834,7 +851,7 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
               "put_change_pct":pct(power["put_power"],prev["put_power"]) if prev else 0.0}
         if _power_history and _power_history[-1]["time"]==minute: _power_history[-1]=snap
         else:
-            _power_history.append(snap); del _power_history[:-5]
+            _power_history.append(snap); del _power_history[:-10]
         row={"time":minute,"call_poc":legs["ce_poc"],"put_poc":legs["pe_poc"],"tloc":straddle["tloc"]}
         if not _poc_history or any(_poc_history[-1][k]!=row[k] for k in ("call_poc","put_poc","tloc")):
             if _poc_history and _poc_history[-1]["time"]==minute: _poc_history[-1]=row
@@ -1207,6 +1224,8 @@ def load_chain_and_bars(idx_name, req_exp="", req_strike=0, reset_rotation=True)
                         "ce_id": c_id, "pe_id": p_id,
                         "ce_ltp": float(legs.get("ce", dict()).get("last_price", 0) or 0),
                         "pe_ltp": float(legs.get("pe", dict()).get("last_price", 0) or 0),
+                        "ce_open": float((legs.get("ce", dict()).get("ohlc", dict()) or dict()).get("open", 0) or 0),
+                        "pe_open": float((legs.get("pe", dict()).get("ohlc", dict()) or dict()).get("open", 0) or 0),
                     }
             except Exception:
                 pass
@@ -1470,6 +1489,11 @@ def api_cfg():
             state["start_hm"] = datetime.now(IST).strftime("%H:%M") if state["auto_trade"] else "09:15"
             log_order(f"MODE -> {'LIVE TRADE (REAL DHAN)' if state['auto_trade'] else 'PAPER TRADE (FULL DAY P&L)'}")
             return jsonify({"ok": True})
+        if "show_dex" in d or "show_dom" in d:
+            cfg_ui=state.setdefault("ui_config",{"show_dex":True,"show_dom":True})
+            if "show_dex" in d: cfg_ui["show_dex"]=bool(d["show_dex"])
+            if "show_dom" in d: cfg_ui["show_dom"]=bool(d["show_dom"])
+            return jsonify({"ok": True, "ui_config": cfg_ui})
         if "auto_strike" in d:
             state["auto_strike"] = bool(d["auto_strike"])
             log_order(f"AUTO STRIKE SHIFT -> {'ON' if state['auto_strike'] else 'OFF (MANUAL STRIKE LOCKED)'}")
@@ -1645,7 +1669,9 @@ HTML += '<button id="chartTypeBtn" onclick="toggleChartType()" style="background
 HTML += '<button id="tsToggleBtn" onclick="toggleTsChart()" style="background:#0284c7">TS CHART: ON</button>'
 HTML += '<button onclick="zoomChart(1.3)" style="background:#334155">Z+</button>'
 HTML += '<button onclick="zoomChart(0.75)" style="background:#334155">Z-</button>'
-HTML += '<button onclick="scrollNow()" style="background:#0f766e">NOW</button></div>'
+HTML += '<button onclick="scrollNow()" style="background:#0f766e">NOW</button>'
+HTML += '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:800;cursor:pointer"><input id="showDexChk" type="checkbox" checked onchange="toggleProfiles()">DEX Profile</label>'
+HTML += '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:800;cursor:pointer"><input id="showDomChk" type="checkbox" checked onchange="toggleProfiles()">DOM Profile</label></div>'
 HTML += '<div id="banner" class="banner" style="background:#991b1b"><span>STOPPED - CLICK START TO BEGIN</span><span id="spotTxt" style="font-size:12px">SPOT: 0.00</span></div>'
 HTML += '<div class="grid">'
 HTML += '<div class="kpi"><span id="pnlTitle">PAPER NET P&L (PTS / RS)</span><b id="pnlKpi" style="color:#10b981">0.0 pts (Rs 0)</b><div id="trailInPnl" style="font-size:11px;font-weight:800;color:#f59e0b;margin-top:2px">Trail SL: - | Next 10% SL: -</div></div>'
@@ -1654,6 +1680,7 @@ HTML += '<div class="kpi"><span>AUTO SWING-LOW SL (PTS)</span><b id="slKpi" styl
 HTML += '<div class="kpi"><span>CALL LTP (Open) / CE ORB MID</span><b id="ceKpi" style="color:#14b8a6">0.00 / 0.00</b></div>'
 HTML += '<div class="kpi"><span>PUT LTP (Open) / PE ORB MID</span><b id="peKpi" style="color:#f43f5e">0.00 / 0.00</b></div></div>'
 # Phase 2 simple view: header cards + strike table + power (approx, display only)
+HTML += '<div style="font-size:11px;font-weight:800;margin:4px 2px">Price colour: <span style="color:#10b981">GREEN ▼ Open &gt; LTP</span> &nbsp;|&nbsp; <span style="color:#ef4444">RED ▲ LTP &gt; Open</span></div>'
 HTML += '<div class="box" id="phase1Box"><b style="font-size:11px;color:var(--sub)">SIMPLE VIEW - POC / TLOC / TREND / POWER (APPROX):</b>'
 HTML += '<div class="simple-grid">'
 for _lbl, _id, _col in [("Call Last Close","callLast","#14b8a6"),("Put Last Close","putLast","#f43f5e"),
@@ -1663,22 +1690,23 @@ for _lbl, _id, _col in [("Call Last Close","callLast","#14b8a6"),("Put Last Clos
 HTML += '<div class="kpi simple-card"><span>MultiTrend</span><b id="mtLbl" style="font-size:15px">NEUTRAL</b></div>'
 HTML += '<div class="kpi simple-card market-card"><span>Market Trend</span><b style="font-size:15px;white-space:nowrap"><span id="mktLbl" style="display:inline">NEUTRAL</span> <span id="mktConf" style="display:inline;font-size:11px;color:var(--sub)">50%</span></b>'
 HTML += '<div style="font-size:11px;font-weight:800;white-space:nowrap">CE <span id="ceDots" style="display:inline">RRRRR</span> <span id="ceGR" style="display:inline">0G/5R</span> &nbsp; PE <span id="peDots" style="display:inline">RRRRR</span> <span id="peGR" style="display:inline">0G/5R</span></div></div></div>'
-HTML += '<div id="dirBig" style="font-size:26px;font-weight:900;text-align:center;margin-top:6px">WAIT</div>'
-HTML += '<div id="riskLine" style="font-size:11px;font-weight:800;text-align:center;color:var(--sub)"></div>'
-HTML += '<div style="font-size:11px;font-weight:800;margin-top:6px">STR-zero <span id="strZero">0.00</span> &nbsp;|&nbsp; STR <span id="strVal">0.00</span> (<span id="strTrend">FLAT</span>, <span id="strRaise">NONE</span>) &nbsp;|&nbsp; Call Power <span id="callPow">0</span> &nbsp; Put Power <span id="putPow">0</span> &nbsp; <span id="powSent">Neutral</span></div>'
-HTML += '<div id="powHist" style="font-size:10px;color:var(--sub);margin-top:2px"></div>'
-HTML += '<div style="font-size:11px;font-weight:800;margin-top:4px">CVD CE <span id="cvdCe">0</span> <span id="cvdCeCh" style="color:var(--sub);font-weight:600"></span> &nbsp;|&nbsp; CVD PE <span id="cvdPe">0</span> <span id="cvdPeCh" style="color:var(--sub);font-weight:600"></span></div>'
-HTML += '<table style="margin-top:6px"><thead><tr><th>Strike</th><th>CE LTP / Sellers SL</th><th>CE Trend</th><th>PE LTP / Sellers SL</th><th>PE Trend</th><th>Meter</th></tr></thead><tbody id="strikeBody"></tbody></table>'
-HTML += '<div class="profile-grid">'
-HTML += '<div class="kpi profile-card"><span>DEX Profile CE (approx, volume profile)</span><div id="dexCe" style="font-size:11px"></div></div>'
-HTML += '<div class="kpi profile-card"><span>DEX Profile PE (approx, volume profile)</span><div id="dexPe" style="font-size:11px"></div></div>'
-HTML += '<div class="kpi profile-card"><span id="domLbl" style="text-transform:none">DOM (approx, 15m candle volume split)</span><div id="domBox" style="font-size:11px"></div></div></div>'
-HTML += '<div id="pocHist" style="font-size:10px;color:var(--sub);margin-top:4px"></div>'
-HTML += '<div id="mktVotes" style="font-size:10px;color:var(--sub);margin-top:4px"></div></div>'
 HTML += '<div class="box" style="overflow-x:auto" id="scrollWrap"><canvas id="cv" height="270"></canvas>'
 HTML += '<div id="tsPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
 HTML += '<div style="font-size:10px;font-weight:800;color:#38bdf8;padding-left:10px">DUAL CE (BLUE) & PE (RED) TRENDSCALPER (-100 TO +100) - ZERO CROSSOVER DOTS</div>'
 HTML += '<canvas id="tsCv" height="145"></canvas></div></div>'
+HTML += '<div id="dirBig" style="font-size:26px;font-weight:900;text-align:center;margin-top:6px">WAIT</div>'
+HTML += '<div id="riskLine" style="font-size:11px;font-weight:800;text-align:center;color:var(--sub)"></div>'
+HTML += '<div style="font-size:11px;font-weight:800;margin-top:6px">STR-zero <span id="strZero">0.00</span> &nbsp;|&nbsp; STR <span id="strVal">0.00</span> (<span id="strTrend">FLAT</span>, <span id="strRaise">NONE</span>) &nbsp;|&nbsp; Call Power <span id="callPow">0</span> &nbsp; Put Power <span id="putPow">0</span> &nbsp; <span id="powSent">Neutral</span></div>'
+HTML += '<div style="font-size:11px;font-weight:800;margin-top:8px">Power History</div>'
+HTML += '<table style="margin-top:4px"><thead><tr><th>Time</th><th>Call Power</th><th>Put Power</th><th>Sentiment</th></tr></thead><tbody id="powHistBody"></tbody></table>'
+HTML += '<div style="font-size:11px;font-weight:800;margin-top:4px">CVD CE <span id="cvdCe">0</span> <span id="cvdCeCh" style="color:var(--sub);font-weight:600"></span> &nbsp;|&nbsp; CVD PE <span id="cvdPe">0</span> <span id="cvdPeCh" style="color:var(--sub);font-weight:600"></span></div>'
+HTML += '<table style="margin-top:6px"><thead><tr><th>Strike</th><th>CE LTP / Sellers SL</th><th>CE Trend</th><th>PE LTP / Sellers SL</th><th>PE Trend</th><th>Meter</th></tr></thead><tbody id="strikeBody"></tbody></table>'
+HTML += '<div class="profile-grid" id="profileGrid">'
+HTML += '<div class="kpi profile-card" id="dexCardCe"><span>DEX Profile CE (approx, volume profile)</span><div id="dexCe" style="font-size:11px"></div></div>'
+HTML += '<div class="kpi profile-card" id="dexCardPe"><span>DEX Profile PE (approx, volume profile)</span><div id="dexPe" style="font-size:11px"></div></div>'
+HTML += '<div class="kpi profile-card" id="domCard"><span id="domLbl" style="text-transform:none">DOM (approx, 15m candle volume split)</span><div id="domBox" style="font-size:11px"></div></div></div>'
+HTML += '<div id="pocHist" style="font-size:10px;color:var(--sub);margin-top:4px"></div>'
+HTML += '<div id="mktVotes" style="font-size:10px;color:var(--sub);margin-top:4px"></div></div>'
 HTML += '<div class="box"><b style="font-size:11px;color:var(--sub)" id="ledgerTitle">PAPER TRADES & P&L LEDGER:</b>'
 HTML += '<table><thead><tr><th>Time</th><th>Side</th><th>Swing SL (Rs / Pts)</th><th>In to Out</th><th>Pts</th><th>P&L (Rs)</th><th>Exit Reason</th></tr></thead><tbody id="pnlBody"></tbody></table></div>'
 HTML += '<div class="box"><div id="pills"></div><div id="logs" style="font-size:11px;color:var(--sub);margin-top:6px;max-height:85px;overflow-y:auto"></div></div>'
@@ -1728,6 +1756,27 @@ function toggleChartType(){
   document.getElementById('chartTypeBtn').innerText = (chartMode === "line") ? "LINE CHART" : "CANDLE CHART";
   if(latestData) draw(latestData);
 }
+
+async function toggleProfiles(){
+  const showDex=document.getElementById('showDexChk').checked;
+  const showDom=document.getElementById('showDomChk').checked;
+  applyProfiles(showDex,showDom);
+  localStorage.setItem('ot_show_dex',showDex?'1':'0');
+  localStorage.setItem('ot_show_dom',showDom?'1':'0');
+  try{ await fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({show_dex:showDex,show_dom:showDom})}); }catch(e){}
+}
+function applyProfiles(showDex,showDom){
+  const dc=document.getElementById('dexCardCe'), dp=document.getElementById('dexCardPe'), dm=document.getElementById('domCard'), grid=document.getElementById('profileGrid');
+  if(dc) dc.style.display=showDex?'':'none';
+  if(dp) dp.style.display=showDex?'':'none';
+  if(dm) dm.style.display=showDom?'':'none';
+  if(grid) grid.style.display=(showDex||showDom)?'':'none';
+  const cx=document.getElementById('showDexChk'), cm=document.getElementById('showDomChk');
+  if(cx) cx.checked=!!showDex;
+  if(cm) cm.checked=!!showDom;
+}
+(function(){ const dx=localStorage.getItem('ot_show_dex'), dm=localStorage.getItem('ot_show_dom');
+  if(dx!==null||dm!==null) applyProfiles(dx!=='0',dm!=='0'); })();
 
 function toggleTsChart(){
   showTs = !showTs;
@@ -2141,8 +2190,9 @@ HTML += """
     const _co=(d.ce_open||((d.chart||[])[0]||{}).co||0), _po=(d.pe_open||((d.chart||[])[0]||{}).po||0);
     const _cc=_co>d.ce_ltp?'#10b981':'#ef4444', _pc=_po>d.pe_ltp?'#10b981':'#ef4444';
     const _ce=document.getElementById('ceKpi'), _pe=document.getElementById('peKpi');
-    _ce.innerText='Rs '+d.ce_ltp.toFixed(2)+' (Open '+_co.toFixed(2)+') / Rs '+d.sig.ce_mid.toFixed(2); _ce.style.color=_cc;
-    _pe.innerText='Rs '+d.pe_ltp.toFixed(2)+' (Open '+_po.toFixed(2)+') / Rs '+d.sig.pe_mid.toFixed(2); _pe.style.color=_pc;
+    _ce.innerText='Rs '+d.ce_ltp.toFixed(2)+' '+(_co>d.ce_ltp?'\u25BC':'\u25B2')+' (Open '+_co.toFixed(2)+') / Rs '+d.sig.ce_mid.toFixed(2); _ce.style.color=_cc;
+    _pe.innerText='Rs '+d.pe_ltp.toFixed(2)+' '+(_po>d.pe_ltp?'\u25BC':'\u25B2')+' (Open '+_po.toFixed(2)+') / Rs '+d.sig.pe_mid.toFixed(2); _pe.style.color=_pc;
+    const _ui=d.ui_config||{}; if(_ui.show_dex!==undefined||_ui.show_dom!==undefined) applyProfiles(_ui.show_dex!==false,_ui.show_dom!==false);
 
     const es = document.getElementById('exp'), ss = document.getElementById('st');
     const expKey = d.expiries.join(',');
@@ -2181,8 +2231,8 @@ HTML += """
     // Phase 2 simple view fields
     const lg = ph.legs || {};
     const _cl=document.getElementById('callLast'), _pl=document.getElementById('putLast');
-    _cl.innerText=(lg.ce_last!=null?lg.ce_last:(d.ce_ltp||0)).toFixed(2); _cl.style.color=((lg.ce_open||d.ce_open||0)>(d.ce_ltp||0))?'#10b981':'#ef4444';
-    _pl.innerText=(lg.pe_last!=null?lg.pe_last:(d.pe_ltp||0)).toFixed(2); _pl.style.color=((lg.pe_open||d.pe_open||0)>(d.pe_ltp||0))?'#10b981':'#ef4444';
+    _cl.innerText=(lg.ce_last!=null?lg.ce_last:(d.ce_ltp||0)).toFixed(2)+' '+(lg.ce_arrow_vs_open||(((lg.ce_open||d.ce_open||0)>(d.ce_ltp||0))?'\u25BC':'\u25B2')); _cl.style.color=((lg.ce_open||d.ce_open||0)>(d.ce_ltp||0))?'#10b981':'#ef4444';
+    _pl.innerText=(lg.pe_last!=null?lg.pe_last:(d.pe_ltp||0)).toFixed(2)+' '+(lg.pe_arrow_vs_open||(((lg.pe_open||d.pe_open||0)>(d.pe_ltp||0))?'\u25BC':'\u25B2')); _pl.style.color=((lg.pe_open||d.pe_open||0)>(d.pe_ltp||0))?'#10b981':'#ef4444';
     document.getElementById('callPoc').innerText = (ph.ce_poc||0).toFixed(2);
     document.getElementById('putPoc').innerText = (ph.pe_poc||0).toFixed(2);
     const pw = ph.power || {};
@@ -2191,14 +2241,14 @@ HTML += """
     cpEl.innerText = fmtPow(pw.call_power); cpEl.style.color = (pw.call_power||0)>=0 ? '#10b981' : '#ef4444';
     ppEl.innerText = fmtPow(pw.put_power); ppEl.style.color = (pw.put_power||0)>=0 ? '#10b981' : '#ef4444';
     document.getElementById('powSent').innerText = pw.sentiment || 'Neutral';
-    document.getElementById('powHist').innerText = (pw.history||new Array()).map(h=>h.time+' CE '+fmtPow(h.call_power)+' / PE '+fmtPow(h.put_power)+' '+h.sentiment).join('  |  ');
+    document.getElementById('powHistBody').innerHTML = (pw.history||new Array()).slice(0,10).map(h=>'<tr><td>'+h.time+'</td><td style="color:'+((h.call_power||0)>=0?'#10b981':'#ef4444')+'"><b>'+fmtPow(h.call_power)+'</b> <span style="color:var(--sub);font-size:10px">('+((h.call_change_pct||0)>=0?'+':'')+(h.call_change_pct||0)+'%)</span></td><td style="color:'+((h.put_power||0)>=0?'#10b981':'#ef4444')+'"><b>'+fmtPow(h.put_power)+'</b> <span style="color:var(--sub);font-size:10px">('+((h.put_change_pct||0)>=0?'+':'')+(h.put_change_pct||0)+'%)</span></td><td>'+h.sentiment+'</td></tr>').join('') || '<tr><td colspan="4" style="color:var(--sub)">No data yet</td></tr>';
     const cvd = ph.cvd || {};
     const cvdCeEl=document.getElementById('cvdCe'), cvdPeEl=document.getElementById('cvdPe');
     cvdCeEl.innerText=fmtPow(cvd.ce); cvdCeEl.style.color=(cvd.ce||0)>=0?'#10b981':'#ef4444';
     cvdPeEl.innerText=fmtPow(cvd.pe); cvdPeEl.style.color=(cvd.pe||0)>=0?'#10b981':'#ef4444';
     document.getElementById('cvdCeCh').innerText='(5m '+((cvd.ce_change_5||0)>=0?'+':'')+fmtPow(cvd.ce_change_5)+' '+(cvd.ce_trend||'FLAT')+')';
     document.getElementById('cvdPeCh').innerText='(5m '+((cvd.pe_change_5||0)>=0?'+':'')+fmtPow(cvd.pe_change_5)+' '+(cvd.pe_trend||'FLAT')+')';
-    document.getElementById('strikeBody').innerHTML = (ph.strike_table||new Array()).map(r=>'<tr'+(r.selected?' style="font-weight:800"':'')+'><td>'+r.strike+(r.selected?' *':'')+'</td><td style="color:'+(r.ce_colour==='green'?'#10b981':'#ef4444')+'">'+(r.ce_ltp||0).toFixed(2)+' / '+(r.ce_sellers_sl||0).toFixed(2)+' '+(r.ce_arrow||'')+'</td><td>'+dotHtml(r.ce_dots)+'</td><td style="color:'+(r.pe_colour==='green'?'#10b981':'#ef4444')+'">'+(r.pe_ltp||0).toFixed(2)+' / '+(r.pe_sellers_sl||0).toFixed(2)+' '+(r.pe_arrow||'')+'</td><td>'+dotHtml(r.pe_dots)+'</td><td>'+(r.meter||0).toFixed(2)+'</td></tr>').join('');
+    document.getElementById('strikeBody').innerHTML = (ph.strike_table||new Array()).map(r=>'<tr'+(r.selected?' style="font-weight:800"':'')+'><td>'+r.strike+(r.selected?' *':'')+'</td><td><span style="color:'+((r.ce_ltp_colour||r.ce_colour)==='green'?'#10b981':'#ef4444')+'"><b>'+(r.ce_ltp||0).toFixed(2)+' '+(r.ce_arrow_vs_open||r.ce_arrow||'')+'</b></span> / <span style="color:'+(r.ce_colour==='green'?'#10b981':'#ef4444')+'">'+(r.ce_sellers_sl||0).toFixed(2)+' '+(r.ce_arrow||'')+'</span></td><td>'+dotHtml(r.ce_dots)+'</td><td><span style="color:'+((r.pe_ltp_colour||r.pe_colour)==='green'?'#10b981':'#ef4444')+'"><b>'+(r.pe_ltp||0).toFixed(2)+' '+(r.pe_arrow_vs_open||r.pe_arrow||'')+'</b></span> / <span style="color:'+(r.pe_colour==='green'?'#10b981':'#ef4444')+'">'+(r.pe_sellers_sl||0).toFixed(2)+' '+(r.pe_arrow||'')+'</span></td><td>'+dotHtml(r.pe_dots)+'</td><td>'+(r.meter||0).toFixed(2)+'</td></tr>').join('');
     const dirEl=document.getElementById('dirBig'); dirEl.innerText=ph.direction||'WAIT';
     dirEl.style.color=(ph.direction||'').startsWith('CALL')?'#10b981':((ph.direction||'').startsWith('PUT')?'#ef4444':'#94a3b8');
     document.getElementById('strZero').innerText=((ph.str_zero||{}).value||0).toFixed(2);
