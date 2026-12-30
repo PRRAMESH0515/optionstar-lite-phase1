@@ -62,7 +62,8 @@ state = {
     "order_logs": list(),
     "last_update": "Paste Dhan Token & Click Connect",
     "ce_ltp": 0.0, "pe_ltp": 0.0, "ce_open": 0.0, "pe_open": 0.0, "ce_ltp_colour": "red", "pe_ltp_colour": "red",
-    "ui_config": {"show_dex": True, "show_dom": True},
+    "ui_config": {"show_dex": False, "show_dom": False, "show_smi": False, "show_cpr": False},
+    "cpr_prev": {"high": 0.0, "low": 0.0, "close": 0.0},
     "chart": list(),
     "pnl": {
         "net_pts": 0.0, "net_rs": 0.0, "wins": 0, "losses": 0,
@@ -106,7 +107,8 @@ state = {
                          "distance_pct": 0.0, "threshold_pts": 0.0,
                          "side": "", "colour": "", "message": "",
                          "time": "", "alerts": list()},
-        "smi": {"value": 0.0, "bias": 0.0, "bias_ema": 0.0, "bias_pct": 0,
+        "cpr": {"pivot": 0.0, "bc": 0.0, "tc": 0.0, "top": 0.0, "bottom": 0.0, "width": 0.0, "width_pct": 0.0, "width_class": "NO DATA", "position": "UNKNOWN", "mode": "WAIT", "bias": "WAIT", "entry_rule": "Enter prev day High/Low/Close or wait for data", "exit_rule": "No CPR trade", "source": "none", "prev_high": 0.0, "prev_low": 0.0, "prev_close": 0.0, "spot": 0.0},
+        "smi": {"enabled": True, "value": 0.0, "bias": 0.0, "bias_ema": 0.0, "bias_pct": 0,
                 "call_share": 50.0, "put_share": 50.0,
                 "volume_multiple": 1.0, "diamond": False, "diamond_dir": 0,
                 "recent_diamond_dir": 0, "diamond_age": None,
@@ -1304,8 +1306,95 @@ def compute_dom(bars, window=15):
     return out
 
 
+
+_cpr_cache = {}  # (index, date) -> {"prev": (h,l,c), "source": str, "tried_at": epoch}
+def compute_cpr(prev_high=0.0, prev_low=0.0, prev_close=0.0, spot=0.0, source="manual"):
+    """CPR (Central Pivot Range) from previous day index OHLC.
+    Pivot=(H+L+C)/3, BC=(H+L)/2, TC=2*Pivot-BC.
+    Wide CPR = range-bound day -> SCALPING only (buy support/sell
+    resistance, small target, tight SL, no trend hold).
+    Narrow CPR = trending day -> TRENDING (breakout entry, hold
+    with trail SL). Price inside CPR = WAIT, no trade.
+    Above CPR bullish (buy CE on dip to TC), below bearish
+    (buy PE on rise to BC). Display/mode only for now."""
+    h,l,c,sp = float(prev_high or 0),float(prev_low or 0),float(prev_close or 0),float(spot or 0)
+    base = {"pivot":0.0,"bc":0.0,"tc":0.0,"top":0.0,"bottom":0.0,"width":0.0,
+            "width_pct":0.0,"width_class":"NO DATA","position":"UNKNOWN",
+            "mode":"WAIT","bias":"WAIT","source":"none",
+            "prev_high":round(h,2),"prev_low":round(l,2),"prev_close":round(c,2),
+            "spot":round(sp,2),"r1":0.0,"s1":0.0,
+            "entry_rule":"Enter prev day High/Low/Close below CPR box, or wait for auto data",
+            "exit_rule":"No CPR trade"}
+    if not (h>0 and l>0 and c>0 and h>=l):
+        return base
+    pivot=(h+l+c)/3.0; bc=(h+l)/2.0; tc=2.0*pivot-bc
+    top,bottom=max(bc,tc),min(bc,tc); width=abs(tc-bc)
+    width_pct=width/pivot*100.0 if pivot else 0.0
+    width_class="NARROW" if width_pct<=0.10 else ("WIDE" if width_pct>=0.25 else "NORMAL")
+    if sp<=0: position="UNKNOWN"
+    elif sp>top: position="ABOVE"
+    elif sp<bottom: position="BELOW"
+    else: position="INSIDE"
+    if position in ("INSIDE","UNKNOWN"):
+        mode="WAIT"
+        entry="WAIT inside CPR - no trade. Entry only after price accepts above TC (CE) or below BC (PE)"
+        exitr="No trade inside CPR"
+    elif width_class=="WIDE":
+        mode="SCALPING"
+        entry=("Wide CPR range day: scalp only. " +
+               ("Buy CE near TC/support, sell near resistance" if position=="ABOVE"
+                else "Buy PE near BC/resistance, sell near support"))
+        exitr="Small target, tight SL, book fast - do NOT hold for trend"
+    else:
+        mode="TRENDING"
+        entry=("Narrow CPR trend day: " +
+               ("buy CE on dip to TC / breakout hold above TC" if position=="ABOVE"
+                else "buy PE on rise to BC / breakdown hold below BC"))
+        exitr="Hold with trail SL; exit if price closes back inside CPR"
+    base.update({"pivot":round(pivot,2),"bc":round(bc,2),"tc":round(tc,2),
+        "top":round(top,2),"bottom":round(bottom,2),"width":round(width,2),
+        "width_pct":round(width_pct,3),"width_class":width_class,
+        "position":position,"mode":mode,
+        "bias":"BULLISH" if position=="ABOVE" else ("BEARISH" if position=="BELOW" else "WAIT"),
+        "source":source,"entry_rule":entry,"exit_rule":exitr,
+        "r1":round(2*pivot-l,2),"s1":round(2*pivot-h,2)})
+    return base
+
+def _fetch_prev_day_ohlc(api, idx, cfg):
+    """Previous trading day index H/L/C via Dhan historical daily
+    (cached once per index/day; manual inputs override in refresh).
+    Returns (h,l,c,source) or None. Never raises."""
+    today=datetime.now(IST).strftime("%Y-%m-%d")
+    key=(idx,today); hit=_cpr_cache.get(key)
+    if hit and hit.get("prev"):
+        return hit["prev"]+("auto",)
+    if hit and time.time()-hit.get("tried_at",0)<3600:
+        return None
+    _cpr_cache[key]={"prev":None,"tried_at":time.time()}
+    try:
+        fn=getattr(api,"historical_daily_data",None)
+        if not fn: return None
+        frm=(datetime.now(IST)-timedelta(days=10)).strftime("%Y-%m-%d")
+        raw=fn(str(cfg["spot_id"]),cfg["idx_exch"],"INDEX",frm,today)
+        data=raw.get("data",{}) if isinstance(raw,dict) else {}
+        if isinstance(data,dict):
+            highs, lows, closes = data.get("high") or [], data.get("low") or [], data.get("close") or []
+            stamps = data.get("timestamp") or []
+            rows=[]
+            for i in range(min(len(highs),len(lows),len(closes))):
+                d=datetime.fromtimestamp(stamps[i],tz=IST).strftime("%Y-%m-%d") if i<len(stamps) else ""
+                if d and d<today:
+                    rows.append((float(highs[i]),float(lows[i]),float(closes[i])))
+            if rows:
+                _cpr_cache[key]={"prev":rows[-1],"tried_at":time.time()}
+                return rows[-1]+("auto",)
+    except Exception:
+        pass
+    return None
+
 def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
-                   zone_res=0.0, zone_sup=0.0, context_key="", tick_profile=None):
+                   zone_res=0.0, zone_sup=0.0, context_key="", tick_profile=None,
+                   smi_enabled=True, cpr=None):
     """Bundle indicators: MSV Market Trend, STR-zero MultiTrend, Power
     delta, POC history, DEX/DOM. Trend labels are 3-minute confirmed;
     raw labels + pending counts are exposed for transparency."""
@@ -1408,7 +1497,8 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
             "strike_table":strike_table,"power":power,"cvd":_cvd,
             "cvd_alert":_cvd_alert,
             "retest_alert":compute_retest_alert(legs, minute),
-            "smi":compute_smi(bars, legs, power),
+            "smi":(dict(compute_smi(bars, legs, power), enabled=True) if smi_enabled else {"enabled":False,"value":0.0,"bias":0.0,"bias_ema":0.0,"bias_pct":0,"call_share":50.0,"put_share":50.0,"volume_multiple":1.0,"diamond":False,"diamond_dir":0,"recent_diamond_dir":0,"diamond_age":None,"diamond_time":"","diamond_multiple":0.0,"strong_dir":0,"label":"WAIT","hold_dir":0,"bar_dir":0,"persistent_dir":0,"streak_dir":0,"streak":0,"series":[]}),
+            "cpr":cpr or compute_cpr(spot=spot),
             "poc_method":poc_method,
             "tick_profile":{l:{"poc":tick_profile[l]["poc"],"ticks":tick_profile[l]["ticks"],"raw_total":int(tick_profile[l]["raw_total"]),"ready":bool(_tick_ready_map.get(l))} for l in ("ce","pe")} if tick_profile else {},
             "dex":_dex,"dom":compute_dom(bars)}
@@ -1511,7 +1601,8 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
     closed_trades = list()
     # SMI strong-buy + hold (Ramesh 30 Dec): per-bar SMI + cumulative
     # Power sentiment, replayed deterministically like other signals.
-    smi_series = compute_smi_series(bars)
+    _smi_on = bool(state.get("ui_config",{}).get("show_smi", False))
+    smi_series = compute_smi_series(bars) if _smi_on else [{"diamond_dir":0,"bias_ema":0.0,"call_share":50.0,"put_share":50.0} for _ in bars]
     _pow_ce_s = _signed_delta_series(bars, "ce")
     _pow_pe_s = _signed_delta_series(bars, "pe")
     smi_hold = False; smi_strong_i = 0
@@ -2028,10 +2119,19 @@ def refresh_bars_and_signals():
 
     sig, pnl = evaluate_priority_signals(bars, idx == "SENSEX", lot_qty)
     # Phase 1 indicators (display/state only; no order-logic use).
+    _cpr_manual = state.get("cpr_prev", {}) or {}
+    if not state.get("ui_config",{}).get("show_cpr", False):
+        _cpr = compute_cpr(spot=sp_live)
+    elif float(_cpr_manual.get("high",0) or 0)>0:
+        _cpr = compute_cpr(_cpr_manual.get("high"),_cpr_manual.get("low"),_cpr_manual.get("close"),sp_live,source="manual")
+    else:
+        _prev = _fetch_prev_day_ohlc(api, idx, cfg)
+        _cpr = compute_cpr(_prev[0],_prev[1],_prev[2],sp_live,source=_prev[3]) if _prev else compute_cpr(spot=sp_live)
     phase1 = compute_phase1(bars, s_map, int(sel), cfg["step"], sp_live,
                             float(state.get("zone_res", 0) or 0),
                             float(state.get("zone_sup", 0) or 0),
-                            context_key=f"{idx}:{sel}:{state.get('selected_exp','')}:{d_str}", tick_profile=_tick_snap)
+                            context_key=f"{idx}:{sel}:{state.get('selected_exp','')}:{d_str}", tick_profile=_tick_snap,
+                            smi_enabled=bool(state.get("ui_config",{}).get("show_smi", False)), cpr=_cpr)
     chart = [{
         "t": b["t"],
         "co": round(b["co"], 2), "ch": round(b["ch"], 2), "cl": round(b["cl"], 2), "ce": round(b["cc"], 2),
@@ -2192,11 +2292,19 @@ def api_cfg():
             state["start_hm"] = datetime.now(IST).strftime("%H:%M") if state["auto_trade"] else "09:15"
             log_order(f"MODE -> {'LIVE TRADE (REAL DHAN)' if state['auto_trade'] else 'PAPER TRADE (FULL DAY P&L)'}")
             return jsonify({"ok": True})
-        if "show_dex" in d or "show_dom" in d:
-            cfg_ui=state.setdefault("ui_config",{"show_dex":True,"show_dom":True})
-            if "show_dex" in d: cfg_ui["show_dex"]=bool(d["show_dex"])
-            if "show_dom" in d: cfg_ui["show_dom"]=bool(d["show_dom"])
+        if "show_dex" in d or "show_dom" in d or "show_smi" in d or "show_cpr" in d:
+            cfg_ui=state.setdefault("ui_config",{"show_dex":False,"show_dom":False,"show_smi":False,"show_cpr":False})
+            for _k in ("show_dex","show_dom","show_smi","show_cpr"):
+                cfg_ui.setdefault(_k, False)
+                if _k in d: cfg_ui[_k]=bool(d[_k])
             return jsonify({"ok": True, "ui_config": cfg_ui})
+        if "cpr_prev_high" in d or "cpr_prev_low" in d or "cpr_prev_close" in d:
+            cp=state.setdefault("cpr_prev",{"high":0.0,"low":0.0,"close":0.0})
+            for _k,_dk in (("high","cpr_prev_high"),("low","cpr_prev_low"),("close","cpr_prev_close")):
+                if _dk in d:
+                    try: cp[_k]=max(0.0,float(d[_dk] or 0))
+                    except Exception: cp[_k]=0.0
+            return jsonify({"ok": True, "cpr_prev": cp})
         if "auto_strike" in d:
             state["auto_strike"] = bool(d["auto_strike"])
             log_order(f"AUTO STRIKE SHIFT -> {'ON' if state['auto_strike'] else 'OFF (MANUAL STRIKE LOCKED)'}")
@@ -2394,8 +2502,9 @@ HTML += '<button id="tsToggleBtn" onclick="toggleTsChart()" style="background:#0
 HTML += '<button onclick="zoomChart(1.3)" style="background:#334155">Z+</button>'
 HTML += '<button onclick="zoomChart(0.75)" style="background:#334155">Z-</button>'
 HTML += '<button onclick="scrollNow()" style="background:#0f766e">NOW</button>'
-HTML += '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:800;cursor:pointer"><input id="showDexChk" type="checkbox" checked onchange="toggleProfiles()">DEX Profile</label>'
-HTML += '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:800;cursor:pointer"><input id="showDomChk" type="checkbox" checked onchange="toggleProfiles()">DOM Profile</label></div>'
+HTML += '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:800;cursor:pointer"><input id="showDexChk" type="checkbox" onchange="toggleProfiles()">DEX Profile</label>'
+HTML += '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:800;cursor:pointer"><input id="showDomChk" type="checkbox" onchange="toggleProfiles()">DOM Profile</label>'
+HTML += '<label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:800;cursor:pointer"><input id="showSmiChk" type="checkbox" onchange="toggleSmi()">SMI</label><label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:800;cursor:pointer"><input id="showCprChk" type="checkbox" onchange="toggleCpr()">CPR</label></div>'
 HTML += '<div id="banner" class="banner" style="background:#991b1b"><span>STOPPED - CLICK START TO BEGIN</span><span id="spotTxt" style="font-size:12px">SPOT: 0.00</span></div>'
 HTML += '<div class="grid">'
 HTML += '<div class="kpi"><span id="pnlTitle">PAPER NET P&L (PTS / RS)</span><b id="pnlKpi" style="color:#10b981">0.0 pts (Rs 0)</b><div id="trailInPnl" style="font-size:11px;font-weight:800;color:#f59e0b;margin-top:2px">Swing SL: - | Trail SL: - | Next 10% SL: -</div></div>'
@@ -2417,15 +2526,17 @@ HTML += '<div style="font-size:11px;font-weight:800;white-space:nowrap">CE <span
 # Power box right after Market Trend: red blink = Put Buyers Strong, green blink = Call Buyers Strong
 HTML += '<div class="kpi simple-card power-card neutral" id="powerCard"><span>Power</span><b id="powSent" style="font-size:15px;white-space:nowrap">Neutral</b>'
 HTML += '<div style="font-size:11px;font-weight:800;white-space:nowrap">Call <span id="callPow" style="display:inline">0</span> &nbsp; Put <span id="putPow" style="display:inline">0</span></div></div></div>'
+HTML += '<div class="kpi" id="cprBox" style="margin:4px 0;display:none"><span>CPR (Central Pivot Range) - printed on chart top</span><b id="cprMain" style="font-size:15px">CPR: WAIT</b><div id="cprRule" style="font-size:11px;font-weight:700;color:var(--sub)"></div>'
+HTML += '<div style="font-size:11px;font-weight:800;margin-top:4px">Prev Day H <input id="cprH" type="number" step="0.05" style="width:82px"> L <input id="cprL" type="number" step="0.05" style="width:82px"> C <input id="cprC" type="number" step="0.05" style="width:82px"> <button onclick="saveCpr()" style="background:#334155">Set CPR</button> <span style="color:var(--sub)">(blank = auto)</span></div></div>'
 HTML += '<div class="box" style="overflow-x:auto" id="scrollWrap"><canvas id="cv" height="270"></canvas>'
 HTML += '<div id="tsPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
 HTML += '<div style="font-size:10px;font-weight:800;color:#38bdf8;padding-left:10px">DUAL CE (BLUE) & PE (RED) TRENDSCALPER (-100 TO +100) - ZERO CROSSOVER DOTS</div>'
 HTML += '<canvas id="tsCv" height="145"></canvas></div>'
-HTML += '<div id="smiPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
+HTML += '<div id="smiPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px;display:none">'
 HTML += '<div style="font-size:10px;font-weight:800;color:#f59e0b;padding-left:10px">SMI BARS - <span style="color:#10b981">GREEN = CALL</span> / <span style="color:#ef4444">RED = PUT</span> - &#9670; = VOLUME SPIKE (x = multiple) &nbsp;<span id="smiLbl" style="color:var(--sub)"></span></div>'
 HTML += '<canvas id="smiCv" height="110"></canvas></div></div>'
 HTML += '<div id="dirBig" style="font-size:26px;font-weight:900;text-align:center;margin-top:6px">WAIT</div>'
-HTML += '<div id="smiStrong">SMI: WAIT</div>'
+HTML += '<div id="smiStrong" style="display:none">SMI: WAIT</div>'
 HTML += '<div id="riskLine" style="font-size:11px;font-weight:800;text-align:center;color:var(--sub)"></div>'
 HTML += '<div style="font-size:11px;font-weight:800;margin-top:6px">STR-zero <span id="strZero">0.00</span> &nbsp;|&nbsp; STR <span id="strVal">0.00</span> (<span id="strTrend">FLAT</span>, <span id="strRaise">NONE</span>)</div>'
 HTML += '<div style="font-size:11px;font-weight:800;margin-top:8px">Power History</div>'
@@ -2433,7 +2544,7 @@ HTML += '<table style="margin-top:4px"><thead><tr><th>Time</th><th>Call Power</t
 HTML += '<div style="font-size:11px;font-weight:800;margin-top:4px">CVD CE <span id="cvdCe">0</span> <span id="cvdCeCh" style="color:var(--sub);font-weight:600"></span> &nbsp;|&nbsp; CVD PE <span id="cvdPe">0</span> <span id="cvdPeCh" style="color:var(--sub);font-weight:600"></span></div>'
 HTML += '<div id="cvdSignal" style="font-size:22px;font-weight:900;text-align:center;margin:6px 0;color:#94a3b8">CVD: WAIT</div>'
 HTML += '<table style="margin-top:6px"><thead><tr><th>Strike</th><th>CE LTP / Sellers SL</th><th>CE Trend</th><th>PE LTP / Sellers SL</th><th>PE Trend</th><th>Meter</th></tr></thead><tbody id="strikeBody"></tbody></table>'
-HTML += '<div class="profile-grid" id="profileGrid">'
+HTML += '<div class="profile-grid" id="profileGrid" style="display:none">'
 HTML += '<div class="kpi profile-card" id="dexCardCe"><span>DEX Profile CE (approx, volume profile)</span><div id="dexCe" style="font-size:11px"></div></div>'
 HTML += '<div class="kpi profile-card" id="dexCardPe"><span>DEX Profile PE (approx, volume profile)</span><div id="dexPe" style="font-size:11px"></div></div>'
 HTML += '<div class="kpi profile-card" id="domCard"><span id="domLbl" style="text-transform:none">DOM (approx, 15m candle volume split)</span><div id="domBox" style="font-size:11px"></div></div></div>'
@@ -2520,7 +2631,40 @@ function applyProfiles(showDex,showDom){
   if(cm) cm.checked=!!showDom;
 }
 (function(){ const dx=localStorage.getItem('ot_show_dex'), dm=localStorage.getItem('ot_show_dom');
-  if(dx!==null||dm!==null) applyProfiles(dx!=='0',dm!=='0'); })();
+  applyProfiles(dx==='1',dm==='1');
+  if(dx!==null||dm!==null){ try{ fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({show_dex:dx==='1',show_dom:dm==='1'})}); }catch(e){} } })();
+async function toggleSmi(){
+  const show=document.getElementById('showSmiChk').checked;
+  applySmi(show);
+  localStorage.setItem('ot_show_smi',show?'1':'0');
+  try{ await fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({show_smi:show})}); }catch(e){}
+}
+function applySmi(show){
+  const pane=document.getElementById('smiPaneWrap'), lbl=document.getElementById('smiStrong'), chk=document.getElementById('showSmiChk');
+  if(pane) pane.style.display=show?'':'none';
+  if(lbl) lbl.style.display=show?'':'none';
+  if(chk) chk.checked=!!show;
+}
+(function(){ const sm=localStorage.getItem('ot_show_smi'); applySmi(sm==='1');
+  if(sm!==null){ try{ fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({show_smi:sm==='1'})}); }catch(e){} } })();
+async function toggleCpr(){
+  const show=document.getElementById('showCprChk').checked;
+  applyCpr(show);
+  localStorage.setItem('ot_show_cpr',show?'1':'0');
+  try{ await fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({show_cpr:show})}); }catch(e){}
+  if(latestData) draw(latestData);
+}
+function applyCpr(show){
+  const box=document.getElementById('cprBox'), chk=document.getElementById('showCprChk');
+  if(box) box.style.display=show?'':'none';
+  if(chk) chk.checked=!!show;
+}
+(function(){ const cp=localStorage.getItem('ot_show_cpr'); applyCpr(cp==='1');
+  if(cp!==null){ try{ fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({show_cpr:cp==='1'})}); }catch(e){} } })();
+async function saveCpr(){
+  const h=Number(document.getElementById('cprH').value||0), l=Number(document.getElementById('cprL').value||0), c=Number(document.getElementById('cprC').value||0);
+  try{ await fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cpr_prev_high:h,cpr_prev_low:l,cpr_prev_close:c})}); }catch(e){}
+}
 
 function toggleTsChart(){
   showTs = !showTs;
@@ -2643,7 +2787,7 @@ function draw(d){
   if(d.opt_zone_sup > 0) vals.push(d.opt_zone_sup);
   const minV = Math.min(...vals)*0.94, maxV = Math.max(...vals)*1.06;
   const toX = i => 12 + (i/(d.chart.length-1))*(w-78);
-  const toY = v => 20 + (1 - (v-minV)/Math.max(maxV-minV,1))*(h-42);
+  const toY = v => 64 + (1 - (v-minV)/Math.max(maxV-minV,1))*(h-86);
 
   if(d.opt_zone_res > 0){
     const yR = toY(d.opt_zone_res);
@@ -2669,6 +2813,33 @@ function draw(d){
   }
 """
 HTML += """
+  // CPR printed on chart top strip (index scale, separate from premium lines below)
+  const cpr = ((d.phase1 || {}).cpr) || {};
+  if(d.ui_config && d.ui_config.show_cpr === true){
+  ctx.fillStyle = 'rgba(245,158,11,0.08)'; ctx.fillRect(12, 2, w - 78, 56);
+  ctx.font = 'bold 10px sans-serif';
+  if(cpr.pivot > 0){
+    const cMin = Math.min(cpr.bottom, d.spot || cpr.bottom), cMax = Math.max(cpr.top, d.spot || cpr.top);
+    const cPad = Math.max((cMax - cMin) * 0.35, cpr.pivot * 0.0006);
+    const cY = v => 6 + (1 - (v - (cMin - cPad)) / Math.max((cMax + cPad) - (cMin - cPad), 1)) * 46;
+    ctx.fillStyle = 'rgba(245,158,11,0.20)';
+    ctx.fillRect(12, cY(cpr.top), w - 78, Math.max(2, cY(cpr.bottom) - cY(cpr.top)));
+    const cLine = (v, col, lbl, dash) => { const y = cY(v); ctx.setLineDash(dash); ctx.strokeStyle = col; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.moveTo(12, y); ctx.lineTo(w - 66, y); ctx.stroke(); ctx.setLineDash(new Array());
+      ctx.fillStyle = col; ctx.fillText(lbl + ' ' + v.toFixed(2), 14, Math.max(11, y - 2)); };
+    cLine(cpr.tc, '#10b981', 'CPR TC', new Array());
+    cLine(cpr.pivot, '#f59e0b', 'PIVOT', new Array(5, 3));
+    cLine(cpr.bc, '#ef4444', 'CPR BC', new Array());
+    if(d.spot > 0){ const sy = cY(d.spot); ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.arc(w - 78, sy, 4, 0, Math.PI*2); ctx.fill();
+      ctx.fillText('SPOT ' + d.spot.toFixed(2), w - 170, Math.max(11, sy - 5)); }
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillText('CPR ' + (cpr.width_class || '') + ' | ' + (cpr.mode || 'WAIT') + ' | Price ' + (cpr.position || ''), 190, 11);
+  } else {
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillText('CPR: enter Prev Day H/L/C in CPR box (or wait auto data)', 14, 20);
+  }
+  }
   ctx.fillStyle = '#94a3b8'; ctx.font = 'bold 10px sans-serif';
   const stepLbl = Math.max(5, Math.round(140 / pxPerBar));
   for(let i=0;i<d.chart.length;i+=stepLbl) ctx.fillText(d.chart[i].t, toX(i)-12, h-6);
@@ -2750,7 +2921,7 @@ HTML += """
   }
 
   if(showTs) drawTs(d);
-  drawSmi(d);
+  if(d.ui_config && d.ui_config.show_smi === true) drawSmi(d);
   if(autoFollow && hoverIdx < 0) wrap.scrollLeft = wrap.scrollWidth;
 }
 """
@@ -2889,7 +3060,7 @@ function handleHover(clientX, clientY){
   let html = '<b>Time: ' + pt.t + ' IST</b><br><span style="color:#10b981">CE: Rs ' + pt.ce + '</span> | <span style="color:#ef4444">PE: Rs ' + pt.pe + '</span>';
   html += '<br><span style="color:#38bdf8">CE TS: ' + pt.ce_ts + '</span> | <span style="color:#f43f5e">PE TS: ' + pt.pe_ts + '</span>';
   const _smiPt = (((latestData.phase1 || {}).smi || {}).series || new Array()).find(p => p.t === pt.t);
-  if(_smiPt){ const _cs = Math.round(_smiPt.call_share ?? 50); html += '<br><span style="color:#f59e0b">SMI EMA ' + (_smiPt.bias_pct >= 0 ? '+' : '') + _smiPt.bias_pct + '% | Call ' + _cs + '% / Put ' + (100 - _cs) + '% | Vol ' + (_smiPt.volume_multiple || 0).toFixed(1) + 'x' + (_smiPt.diamond ? ' &#9670;' : '') + '</span>'; }
+  if(_smiPt && latestData.ui_config && latestData.ui_config.show_smi === true){ const _cs = Math.round(_smiPt.call_share ?? 50); html += '<br><span style="color:#f59e0b">SMI EMA ' + (_smiPt.bias_pct >= 0 ? '+' : '') + _smiPt.bias_pct + '% | Call ' + _cs + '% / Put ' + (100 - _cs) + '% | Vol ' + (_smiPt.volume_multiple || 0).toFixed(1) + 'x' + (_smiPt.diamond ? ' &#9670;' : '') + '</span>'; }
   if(mk){
     const rPts = (mk.sl - mk.entry).toFixed(1);
     html += '<br><span style="color:#a855f7"><b>' + mk.lbl + '</b> (' + mk.t + ')</span><br>Entry: <b>Rs ' + mk.entry + '</b> | SL: <b style="color:#f59e0b">Rs ' + mk.sl + ' (' + rPts + 'p)</b>';
@@ -3001,7 +3172,7 @@ HTML += """
     const _ce=document.getElementById('ceKpi'), _pe=document.getElementById('peKpi');
     _ce.innerText='Rs '+d.ce_ltp.toFixed(2)+' '+(_co>d.ce_ltp?'\u25BC':'\u25B2')+' (Open '+_co.toFixed(2)+') / Rs '+d.sig.ce_mid.toFixed(2); _ce.style.color=_cc;
     _pe.innerText='Rs '+d.pe_ltp.toFixed(2)+' '+(_po>d.pe_ltp?'\u25BC':'\u25B2')+' (Open '+_po.toFixed(2)+') / Rs '+d.sig.pe_mid.toFixed(2); _pe.style.color=_pc;
-    const _ui=d.ui_config||{}; if(_ui.show_dex!==undefined||_ui.show_dom!==undefined) applyProfiles(_ui.show_dex!==false,_ui.show_dom!==false);
+    const _ui=d.ui_config||{}; applyProfiles(_ui.show_dex===true,_ui.show_dom===true); applySmi(_ui.show_smi===true); applyCpr(_ui.show_cpr===true);
 
     const es = document.getElementById('exp'), ss = document.getElementById('st');
     const expKey = d.expiries.join(',');
@@ -3082,6 +3253,19 @@ HTML += """
       smiEl.innerText = 'SMI: ' + ((smi.bias_pct || 0) >= 0 ? 'Call bias +' : 'Put bias ') + (smi.bias_pct || 0) + '% \u00B7 Call ' + smiCall + '% / Put ' + smiPut + '%';
     }
     document.getElementById('smiLbl').innerText = 'Bias ' + ((smi.bias_pct || 0) >= 0 ? '+' : '') + (smi.bias_pct || 0) + '% | Call ' + smiCall + '% / Put ' + smiPut + '%' + (smi.diamond ? ' | \u25C6 ' + (smi.volume_multiple || 0).toFixed(1) + 'x' : '');
+    const cpr = ph.cpr || {};
+    const cprEl = document.getElementById('cprMain');
+    if(cpr.pivot > 0){
+      cprEl.innerText = 'CPR ' + cpr.width_class + ' (' + cpr.width + ' pts) | Mode: ' + cpr.mode + ' | Price ' + cpr.position + ' CPR | TC ' + cpr.tc.toFixed(2) + ' | Pivot ' + cpr.pivot.toFixed(2) + ' | BC ' + cpr.bc.toFixed(2);
+      cprEl.style.color = cpr.mode === 'SCALPING' ? '#f59e0b' : (cpr.mode === 'TRENDING' ? (cpr.bias === 'BULLISH' ? '#10b981' : '#ef4444') : '#94a3b8');
+      document.getElementById('cprRule').innerText = 'Entry: ' + (cpr.entry_rule || '') + ' | Exit: ' + (cpr.exit_rule || '') + ' | Source: ' + (cpr.source || '');
+      const _setIf = (id, v) => { const el = document.getElementById(id); if(el && document.activeElement !== el && !el.value && v > 0) el.value = v; };
+      _setIf('cprH', cpr.prev_high); _setIf('cprL', cpr.prev_low); _setIf('cprC', cpr.prev_close);
+    } else {
+      cprEl.innerText = 'CPR: WAIT - no prev day data';
+      cprEl.style.color = '#94a3b8';
+      document.getElementById('cprRule').innerText = cpr.entry_rule || 'Enter Prev Day H/L/C below';
+    }
     const ca = ph.cvd_alert || {};
     const caEl = document.getElementById('cvdAlert');
     if(ca.active && ca.id && ca.id !== cvdDismissedId){
