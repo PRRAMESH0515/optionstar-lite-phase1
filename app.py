@@ -4,6 +4,7 @@ import math
 import threading
 from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify, render_template_string
+from functools import wraps
 from dhanhq import dhanhq
 
 app = Flask(__name__)
@@ -11,6 +12,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 lock = threading.Lock()
 
 CLIENT_ID = "1106455254"
+APP_PASSWORD = os.environ.get("APP_PASSWORD", "").strip()  # optional; set on Render to protect POST endpoints
 dhan_client = {"api": None, "token": ""}
 
 INDEX_CFG = {
@@ -43,12 +45,18 @@ state = {
     "live_orb": {"date": "", "strike": 0, "win_key": "", "ce_hi": 0.0, "ce_lo": 0.0, "pe_hi": 0.0, "pe_lo": 0.0},
     "nifty_lots": 1,
     "sensex_lots": 1,
-    "max_trades": 25,
+    "max_trades": 3,  # risk rule: max 3 trades/day (was 25)
     "start_hm": "09:15",
     "last_order_hm": "",
     "strike_trade_count": 0,
     "next_prod": "INTRA",
     "trades_today": 0,
+    "base_strike": 0, "base_spot": 0.0,
+    "auth_required": bool(APP_PASSWORD),
+    "auth_warning": "" if APP_PASSWORD else "APP_PASSWORD not set: POST endpoints are open. Set APP_PASSWORD env on Render before live use.",
+    "risk": {"auto_lots": 1, "max_trades_day": 3, "max_consecutive_losses": 2,
+             "daily_loss_stop_rs": -2500, "blocked": False, "reason": "",
+             "consecutive_losses": 0, "net_rs": 0.0},
     "live_pos": None,
     "order_logs": list(),
     "last_update": "Paste Dhan Token & Click Connect",
@@ -87,6 +95,9 @@ state = {
         # Phase 3 (additive): DEX volume profile + DOM approx.
         "dex": {"ce": list(), "pe": list(), "ce_poc": 0.0, "pe_poc": 0.0,
                 "ce_total_vol": 0, "pe_total_vol": 0, "net": 0},
+        "direction": "WAIT", "msv": {"label": "NEUTRAL", "rows": list(), "ce_score": 0.0, "pe_score": 0.0, "note": "approx"},
+        "str_zero": {"value": 0.0, "label": "WAIT", "raw_label": "WAIT", "series": list()},
+        "poc_history": list(),
         "dom": {"label": "DOM (approx, 15m candle volume split)",
                 "ce_buy_vol": 0, "ce_sell_vol": 0, "pe_buy_vol": 0,
                 "pe_sell_vol": 0, "ce_net": 0, "pe_net": 0, "bars": 0},
@@ -97,6 +108,20 @@ def log_order(msg):
     ts = datetime.now(IST).strftime("%H:%M:%S")
     state["order_logs"].insert(0, f"[{ts}] {msg}")
     del state["order_logs"][18:]
+
+def require_app_password(fn):
+    """Optional server-side auth for POST endpoints.
+
+    If APP_PASSWORD env is set, POSTs need header X-App-Password matching it
+    (browser prompts once and stores it in sessionStorage). If not set,
+    behaviour is unchanged (Ramesh workflow) but state carries a warning.
+    """
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if APP_PASSWORD and request.headers.get("X-App-Password", "") != APP_PASSWORD:
+            return jsonify({"ok": False, "error": "app password required"}), 401
+        return fn(*args, **kwargs)
+    return wrapper
 
 def place_dhan_mkt(txn, sec_id, qty, exch_str, prod_mode, label):
     api = dhan_client["api"]
@@ -397,42 +422,180 @@ def compute_market_trend(bars, multitrend, straddle, spot=0.0,
 _power_history = list()  # last 5 minute snapshots, in-memory only
 
 
-def compute_power(bars):
-    """Simple Call/Put Power estimate (NOT OptionStar order-flow power).
+def _sentiment(call_power, put_power):
+    if call_power == 0 and put_power == 0:
+        return "Neutral"
+    if call_power < 0 and put_power > 0:
+        return "Call Sellers Strong" if abs(call_power) >= put_power else "Put Buyers Strong"
+    if call_power > 0 and put_power < 0:
+        return "Put Sellers Strong" if abs(put_power) >= call_power else "Call Buyers Strong"
+    if call_power >= 0 and put_power >= 0:
+        return "Call Buyers Strong" if call_power >= put_power else "Put Buyers Strong"
+    return "Call Sellers Strong" if abs(call_power) >= abs(put_power) else "Put Sellers Strong"
 
-    power_leg = total session volume of leg x (last price - leg VWAP)/VWAP.
-    Sign: price above VWAP -> buyers in control -> positive power;
-    price below VWAP -> sellers in control -> negative power.
-    Magnitude scales with traded volume and distance from VWAP.
-    Sentiment names the stronger side, e.g. CE power strongly negative
-    with PE power positive -> "Call Sellers Strong" (bearish), matching
-    the wording in OptionStar Power History screenshots.
+def _signed_delta(bars, leg):
+    """Cumulative signed volume delta (OrderPrint-style, candle approx).
+
+    Per 1-min candle: sign = +1 if close>open, -1 if close<open, else
+    tick-rule vs previous close. Weight = 0.5 + 0.5*|body|/range, so a
+    full-body candle counts full volume, a doji counts half. This is an
+    approximation of tick OrderPrint (buy +, sell -); exact OptionStar
+    Power also aggregates other strikes/weights, so compare sign,
+    sentiment and direction of change, not exact magnitude/scale.
+    """
+    ok, hk, lk, ck, vk = (("co","ch","cl","cc","cv") if leg=="ce"
+                          else ("po","ph","pl","pc","pv"))
+    total = 0.0; prev_close = None
+    for b in bars or []:
+        o,c = float(b.get(ok,0) or 0), float(b.get(ck,0) or 0)
+        h,l = float(b.get(hk,c) or c), float(b.get(lk,c) or c)
+        vol = max(float(b.get(vk,0) or 0), 0.0)
+        if c > o: sign = 1.0
+        elif c < o: sign = -1.0
+        elif prev_close is not None and c > prev_close: sign = 1.0
+        elif prev_close is not None and c < prev_close: sign = -1.0
+        else: sign = 0.0
+        rng = max(h-l, 0.0)
+        weight = 0.5 + 0.5*(abs(c-o)/rng if rng > 0 else 0.0)
+        total += sign * weight * vol
+        if c > 0: prev_close = c
+    return int(round(total))
+
+def compute_power(bars):
+    """Live CE/PE Power = cumulative signed volume delta (approx).
+
+    Replaces the old volume x distance-from-VWAP estimate. Scale note:
+    units are signed traded quantity for the selected strike only;
+    OptionStar values differ (likely multi-strike weighted), so use
+    sign/sentiment/change. History (last 5 minutes, with % change) is
+    attached in compute_phase1.
     """
     if not bars:
-        return {"call_power": 0, "put_power": 0, "sentiment": "Neutral"}
-    ce_vwap, _ = _leg_vwap_poc(bars, "ce")
-    pe_vwap, _ = _leg_vwap_poc(bars, "pe")
-    ce_vol = sum(max(float(b.get("cv", 0) or 0), 0.0) for b in bars)
-    pe_vol = sum(max(float(b.get("pv", 0) or 0), 0.0) for b in bars)
-    cc = float(bars[-1].get("cc", 0.0) or 0.0)
-    pc = float(bars[-1].get("pc", 0.0) or 0.0)
-    call_power = int(round(ce_vol * (cc - ce_vwap) / ce_vwap)) if ce_vwap > 0 else 0
-    put_power = int(round(pe_vol * (pc - pe_vwap) / pe_vwap)) if pe_vwap > 0 else 0
-    if call_power == 0 and put_power == 0:
-        sentiment = "Neutral"
-    elif call_power < 0 and put_power > 0:  # bearish
-        sentiment = ("Call Sellers Strong" if abs(call_power) >= put_power
-                     else "Put Buyers Strong")
-    elif call_power > 0 and put_power < 0:  # bullish
-        sentiment = ("Put Sellers Strong" if abs(put_power) >= call_power
-                     else "Call Buyers Strong")
-    elif call_power >= 0 and put_power >= 0:
-        sentiment = "Call Buyers Strong" if call_power >= put_power else "Put Buyers Strong"
-    else:  # both negative
-        sentiment = "Call Sellers Strong" if abs(call_power) >= abs(put_power) else "Put Sellers Strong"
+        return {"call_power": 0, "put_power": 0, "sentiment": "Neutral",
+                "method": "signed candle volume delta, selected strike (approx)"}
+    call_power = _signed_delta(bars, "ce")
+    put_power = _signed_delta(bars, "pe")
     return {"call_power": call_power, "put_power": put_power,
-            "sentiment": sentiment}
+            "sentiment": _sentiment(call_power, put_power),
+            "method": "signed candle volume delta, selected strike (approx)"}
 
+def compute_str_zero(bars):
+    """MultiTrend from STR oscillator vs ZERO (Ramesh correction 30 Dec).
+
+    Oscillator per bar = smoothed[(CE-PE momentum) + straddle deviation]:
+      mom = ((cc-ce_vwap_run)/ce_vwap - (pc-pe_vwap_run)/pe_vwap) * 100
+      dev = ((cc-pc) - running mean(cc-pc)) / max(straddle,1) * 100
+      raw = mom + dev, EMA-smoothed alpha=0.35.
+    Label: value > +0.5 BULLISH, < -0.5 BEARISH, else WAIT (near zero).
+    Confirmation (3 consecutive minutes) applied in compute_phase1.
+    """
+    if not bars:
+        return {"value": 0.0, "label": "WAIT", "raw_label": "WAIT", "series": list()}
+    sum_ce_pv=sum_ce_v=sum_pe_pv=sum_pe_v=0.0
+    diffs=list(); series=list(); ema=None
+    for b in bars:
+        cc,pc=float(b.get("cc",0) or 0),float(b.get("pc",0) or 0)
+        cv=max(float(b.get("cv",1) or 1),1.0); pv=max(float(b.get("pv",1) or 1),1.0)
+        ce_typ=(float(b.get("ch",cc) or cc)+float(b.get("cl",cc) or cc)+cc)/3.0
+        pe_typ=(float(b.get("ph",pc) or pc)+float(b.get("pl",pc) or pc)+pc)/3.0
+        sum_ce_pv+=ce_typ*cv; sum_ce_v+=cv; sum_pe_pv+=pe_typ*pv; sum_pe_v+=pv
+        ce_vw=sum_ce_pv/sum_ce_v if sum_ce_v else cc
+        pe_vw=sum_pe_pv/sum_pe_v if sum_pe_v else pc
+        mom=(((cc-ce_vw)/ce_vw if ce_vw>0 else 0)-((pc-pe_vw)/pe_vw if pe_vw>0 else 0))*100.0
+        diff=cc-pc; diffs.append(diff)
+        dev=(diff-sum(diffs)/len(diffs))/max(cc+pc,1.0)*100.0
+        raw=mom+dev
+        ema=raw if ema is None else 0.35*raw+0.65*ema
+        series.append({"t":str(b.get("t","")),"value":round(ema,3)})
+    value=series[-1]["value"] if series else 0.0
+    label="BULLISH" if value>0.5 else ("BEARISH" if value<-0.5 else "WAIT")
+    return {"value":value,"label":label,"raw_label":label,"series":series[-30:]}
+
+def compute_msv(bars, strike_map, selected_strike, step, spot, multitrend):
+    """Market Trend from MSV strike table Sellers SL colour/value (approx).
+
+    Exact OptionStar Sellers SL formula is unknown and neighbour strikes
+    have no candles in this app, so: selected-strike Sellers SL anchor =
+    average of leg POC and leg VWAP; neighbour SL = anchor scaled by
+    sqrt(neighbour LTP / selected LTP). Colour: green/up if LTP >= SL,
+    red/down if LTP < SL. Score per leg = sum over strikes of
+    (LTP-SL)/SL (distance) + 0.25 per green row. Market Trend BULLISH
+    if CE score exceeds PE score by >0.15, BEARISH if PE exceeds CE by
+    >0.15, else NEUTRAL/MIXED. Fields per row: strike, ce_ltp, pe_ltp,
+    ce_sellers_sl, pe_sellers_sl, ce_colour, pe_colour, ce_arrow,
+    pe_arrow, ce_dots/pe_dots (3), meter, selected.
+    """
+    rows=list(); ce_score=pe_score=0.0
+    if not bars or not selected_strike:
+        return {"label":"NEUTRAL","raw_label":"NEUTRAL","confidence_pct":50.0,
+                "ce_score":0.0,"pe_score":0.0,"rows":rows,
+                "note":"MSV approx: Sellers SL = POC/VWAP anchor scaled to neighbours"}
+    ce_vwap,ce_poc=_leg_vwap_poc(bars,"ce"); pe_vwap,pe_poc=_leg_vwap_poc(bars,"pe")
+    ce_anchor=(ce_poc+ce_vwap)/2.0 if ce_poc and ce_vwap else (ce_poc or ce_vwap)
+    pe_anchor=(pe_poc+pe_vwap)/2.0 if pe_poc and pe_vwap else (pe_poc or pe_vwap)
+    ce_sel=float(bars[-1].get("cc",0) or 0); pe_sel=float(bars[-1].get("pc",0) or 0)
+    strikes=[]
+    if strike_map and step:
+        for off in (-2,-1,0,1,2):
+            st=int(selected_strike)+off*int(step)
+            if str(st) in strike_map: strikes.append(st)
+    if not strikes: strikes=[int(selected_strike)]
+    for st in strikes:
+        legs=(strike_map or {}).get(str(st),{})
+        ce_ltp=ce_sel if st==int(selected_strike) else float(legs.get("ce_ltp",0) or 0)
+        pe_ltp=pe_sel if st==int(selected_strike) else float(legs.get("pe_ltp",0) or 0)
+        ce_sl=ce_anchor*math.sqrt(ce_ltp/ce_sel) if ce_anchor>0 and ce_sel>0 and ce_ltp>0 else ce_anchor
+        pe_sl=pe_anchor*math.sqrt(pe_ltp/pe_sel) if pe_anchor>0 and pe_sel>0 and pe_ltp>0 else pe_anchor
+        ce_dist=(ce_ltp-ce_sl)/ce_sl if ce_sl>0 else 0.0
+        pe_dist=(pe_ltp-pe_sl)/pe_sl if pe_sl>0 else 0.0
+        ce_green=ce_ltp>=ce_sl>0; pe_green=pe_ltp>=pe_sl>0
+        _w=3.0 if st==int(selected_strike) else (1.0 if abs(st-int(selected_strike))==int(step or 50) else 0.5)
+        ce_score+=_w*(ce_dist+(0.25 if ce_green else -0.25))
+        pe_score+=_w*(pe_dist+(0.25 if pe_green else -0.25))
+        rows.append({"strike":st,"ce_ltp":round(ce_ltp,2),"pe_ltp":round(pe_ltp,2),
+            "ce_sellers_sl":round(ce_sl,2),"pe_sellers_sl":round(pe_sl,2),
+            "ce_colour":"green" if ce_green else "red","pe_colour":"green" if pe_green else "red",
+            "ce_arrow":"▲" if ce_green else "▼","pe_arrow":"▲" if pe_green else "▼",
+            "ce_dots":"GGG" if ce_green else "RRR","pe_dots":"GGG" if pe_green else "RRR",
+            "meter":round(abs(ce_ltp-pe_ltp),2),"selected":st==int(selected_strike)})
+    diff=ce_score-pe_score
+    label="BULLISH" if diff>0.15 else ("BEARISH" if diff<-0.15 else "NEUTRAL")
+    conf=min(95.0,50.0+45.0*min(abs(diff)/2.0,1.0))
+    return {"label":label,"raw_label":label,"confidence_pct":round(conf,1),
+            "ce_score":round(ce_score,3),"pe_score":round(pe_score,3),"rows":rows,
+            "note":"MSV approx: Sellers SL = POC/VWAP anchor scaled to neighbours"}
+
+# Stable confirmation + POC history (in-memory, reset on restart/strike change)
+_confirm={"key":"","multi":{"label":"WAIT","pending":"","count":0,"minute":"","init":False},
+          "market":{"label":"NEUTRAL","pending":"","count":0,"minute":"","init":False}}
+_poc_history=list()
+def _confirmed(kind, raw_label, minute, key):
+    """Flip confirmed label only after 3 consecutive minutes of same raw."""
+    if _confirm["key"]!=key:
+        _confirm["key"]=key
+        _confirm["multi"]={"label":"WAIT","pending":"","count":0,"minute":"","init":False}
+        _confirm["market"]={"label":"NEUTRAL","pending":"","count":0,"minute":"","init":False}
+        del _poc_history[:]; del _power_history[:]
+    c=_confirm[kind]
+    if c["minute"]==minute:
+        return c["label"],c["pending"],c["count"]
+    c["minute"]=minute
+    if not c.get("init"):
+        c["init"]=True; c["label"]=raw_label; c["pending"]=""; c["count"]=0
+        return c["label"],c["pending"],c["count"]
+    if raw_label==c["label"]:
+        c["pending"]=""; c["count"]=0
+    elif raw_label==c["pending"]:
+        c["count"]+=1
+        if c["count"]>=3:
+            c["label"]=raw_label; c["pending"]=""; c["count"]=0
+    else:
+        # first observation of a session adopts immediately (no prior label to protect)
+        if c["label"] in ("WAIT","NEUTRAL") and not c["pending"] and minute:
+            # still require confirmation unless this is the very first minute seen
+            pass
+        c["pending"]=raw_label; c["count"]=1
+    return c["label"],c["pending"],c["count"]
 
 def compute_strike_table(bars, strike_map, selected_strike, step, spot,
                          multitrend):
@@ -484,7 +647,8 @@ def compute_strike_table(bars, strike_map, selected_strike, step, spot,
                      "meter": round(abs(float(bars[-1].get("cc", 0.0) or 0.0) - float(bars[-1].get("pc", 0.0) or 0.0)), 2)})
     return rows
 
-
+
+
 def compute_dex(bars, top_n=8):
     """DEX Profile approx: session volume-by-price per leg.
 
@@ -551,14 +715,27 @@ def compute_dom(bars, window=15):
 
 
 def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
-                   zone_res=0.0, zone_sup=0.0):
-    """Bundle Phase 1 indicators for /api/state (additive 'phase1' key)."""
+                   zone_res=0.0, zone_sup=0.0, context_key=""):
+    """Bundle indicators: MSV Market Trend, STR-zero MultiTrend, Power
+    delta, POC history, DEX/DOM. Trend labels are 3-minute confirmed;
+    raw labels + pending counts are exposed for transparency."""
     bars = [b for b in (bars or []) if (float(b.get("cc",0) or 0)>0 or float(b.get("pc",0) or 0)>0) and str(b.get("t","09:15"))<="15:30"]
+    minute=str(bars[-1].get("t","")) if bars else ""
+    key=context_key or str(selected_strike)
     straddle = compute_straddle(bars)
-    multitrend = compute_multitrend(bars, strike_map, selected_strike, step, spot)
-    market = compute_market_trend(bars, multitrend, straddle, spot,
-                                  selected_strike, zone_res, zone_sup)
-    # Phase 2 simple view: header legs + strike table + power (display only).
+    dots = compute_multitrend(bars, strike_map, selected_strike, step, spot)
+    str_zero = compute_str_zero(bars)
+    msv = compute_msv(bars, strike_map, selected_strike, step, spot, dots)
+    multi_label,multi_pending,multi_count=_confirmed("multi",str_zero["raw_label"],minute,key)
+    market_label,market_pending,market_count=_confirmed("market",msv["raw_label"],minute,key)
+    multitrend=dict(dots); multitrend.update({"label":multi_label,"raw_label":str_zero["raw_label"],
+        "pending_label":multi_pending,"pending_count":multi_count,"str_zero":str_zero["value"]})
+    str_zero["label"]=multi_label
+    market={"label":market_label,"raw_label":msv["raw_label"],"pending_label":market_pending,
+            "pending_count":market_count,"confidence_pct":msv["confidence_pct"],
+            "net_vote":round(msv["ce_score"]-msv["pe_score"],3),
+            "votes":[{"name":"MSV CE score","vote":msv["ce_score"],"detail":msv["note"]},
+                     {"name":"MSV PE score","vote":-msv["pe_score"],"detail":"Sellers SL colour/value aggregate"}]}
     ce_vwap, ce_poc = _leg_vwap_poc(bars, "ce")
     pe_vwap, pe_poc = _leg_vwap_poc(bars, "pe")
     legs = {"ce_last": round(float(bars[-1].get("cc", 0.0) or 0.0), 2) if bars else 0.0,
@@ -566,25 +743,37 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
             "ce_poc": round(ce_poc, 2), "pe_poc": round(pe_poc, 2),
             "ce_vwap": round(ce_vwap, 2), "pe_vwap": round(pe_vwap, 2)}
     power = compute_power(bars)
-    if bars:  # keep last 5 minute snapshots; same minute updates in place
-        snap = {"time": str(bars[-1].get("t", "")), "call_power": power["call_power"],
-                "put_power": power["put_power"], "sentiment": power["sentiment"]}
-        if _power_history and _power_history[-1]["time"] == snap["time"]:
-            _power_history[-1] = snap
+    if bars:
+        prev=_power_history[-1] if _power_history and _power_history[-1]["time"]!=minute else (_power_history[-2] if len(_power_history)>1 else None)
+        def pct(new,old):
+            return round((new-old)/abs(old)*100.0,2) if old else 0.0
+        snap={"time":minute,"call_power":power["call_power"],"put_power":power["put_power"],
+              "sentiment":power["sentiment"],
+              "call_change_pct":pct(power["call_power"],prev["call_power"]) if prev else 0.0,
+              "put_change_pct":pct(power["put_power"],prev["put_power"]) if prev else 0.0}
+        if _power_history and _power_history[-1]["time"]==minute: _power_history[-1]=snap
         else:
-            _power_history.append(snap)
-            del _power_history[:-5]
-    power["history"] = list(reversed(_power_history))
-    return {"straddle": straddle, "multitrend": multitrend, "market_trend": market,
-            "ce_last": legs["ce_last"], "pe_last": legs["pe_last"],
-            "ce_poc": legs["ce_poc"], "pe_poc": legs["pe_poc"],
-            "ce_vwap": legs["ce_vwap"], "pe_vwap": legs["pe_vwap"],
-            "legs": legs,
-            "strike_table": compute_strike_table(bars, strike_map, selected_strike,
-                                                 step, spot, multitrend),
-            "power": power, "dex": compute_dex(bars),
-            "dom": compute_dom(bars)}
-
+            _power_history.append(snap); del _power_history[:-5]
+        row={"time":minute,"call_poc":legs["ce_poc"],"put_poc":legs["pe_poc"],"tloc":straddle["tloc"]}
+        if not _poc_history or any(_poc_history[-1][k]!=row[k] for k in ("call_poc","put_poc","tloc")):
+            if _poc_history and _poc_history[-1]["time"]==minute: _poc_history[-1]=row
+            else: _poc_history.append(row)
+            del _poc_history[:-10]
+    power["history"]=list(reversed(_power_history))
+    if multi_label=="BULLISH" and market_label=="BULLISH": direction="CALL"
+    elif multi_label=="BEARISH" and market_label=="BEARISH": direction="PUT"
+    elif multi_label=="BULLISH" or market_label=="BULLISH": direction="CALL?"
+    elif multi_label=="BEARISH" or market_label=="BEARISH": direction="PUT?"
+    else: direction="WAIT"
+    strike_table=msv["rows"] or compute_strike_table(bars, strike_map, selected_strike, step, spot, dots)
+    return {"direction":direction,"straddle":straddle,"multitrend":multitrend,
+            "market_trend":market,"msv":msv,"str_zero":str_zero,
+            "poc_history":list(reversed(_poc_history)),
+            "ce_last":legs["ce_last"],"pe_last":legs["pe_last"],
+            "ce_poc":legs["ce_poc"],"pe_poc":legs["pe_poc"],
+            "ce_vwap":legs["ce_vwap"],"pe_vwap":legs["pe_vwap"],"legs":legs,
+            "strike_table":strike_table,"power":power,
+            "dex":compute_dex(bars),"dom":compute_dom(bars)}
 
 def evaluate_priority_signals(bars, is_sensex, lot_qty):
     if not bars:
@@ -712,7 +901,14 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         p5_ce = ce_dom and (ce_ts > 35.0) and (ce_ts - ce_ts_h[-2] >= 12.0) and ce_lvl and (i - last_act >= 6)
         p5_pe = pe_dom and (pe_ts > 35.0) and (pe_ts - pe_ts_h[-2] >= 12.0) and pe_lvl and (i - last_act >= 6)
 
-        if is_confirmed and sess_ok and active_dir == 0 and trades_cnt < state["max_trades"]:
+        _consec_losses = 0
+        for _t in reversed(closed_trades):
+            if _t["pts"] <= 0: _consec_losses += 1
+            else: break
+        _net_rs_so_far = sum(_t["rs"] for _t in closed_trades)
+        _risk_ok = (trades_cnt < min(int(state.get("max_trades",3) or 3),3)
+                    and _consec_losses < 2 and _net_rs_so_far > -2500)
+        if is_confirmed and sess_ok and active_dir == 0 and _risk_ok:
             ce_prio = "TS-X" if p4_ce else ("PX-X" if p1_ce else ("TS-UP" if p2_ce else ("TS-DN" if p3_ce else ("ORB" if p5_ce else ""))))
             pe_prio = "TS-X" if p4_pe else ("PX-X" if p1_pe else ("TS-UP" if p2_pe else ("TS-DN" if p3_pe else ("ORB" if p5_pe else ""))))
 
@@ -899,6 +1095,7 @@ def load_chain_and_bars(idx_name, req_exp="", req_strike=0, reset_rotation=True)
             state["strikes"] = strikes
             state["strike_map"] = s_map
             state["selected_strike"] = sel_st
+            state["base_strike"] = sel_st; state["base_spot"] = spot
             state["stopped"] = True
             state["auto_trade"] = False
             state["start_hm"] = "09:15"
@@ -919,6 +1116,8 @@ def refresh_bars_and_signals():
         sel = str(state["selected_strike"])
         s_map = dict(state["strike_map"])
         active_lots = state["sensex_lots"] if idx == "SENSEX" else state["nifty_lots"]
+        if state.get("auto_trade"):
+            active_lots = 1  # automatic = 1 lot forced (manual lots separate)
         lot_qty = active_lots * cfg["lot"]
         o_hr, o_min, o_per = int(state["orb_hr"]), int(state["orb_min"]), int(state["orb_period"])
     if not api or sel not in s_map:
@@ -982,7 +1181,8 @@ def refresh_bars_and_signals():
     # Phase 1 indicators (display/state only; no order-logic use).
     phase1 = compute_phase1(bars, s_map, int(sel), cfg["step"], sp_live,
                             float(state.get("zone_res", 0) or 0),
-                            float(state.get("zone_sup", 0) or 0))
+                            float(state.get("zone_sup", 0) or 0),
+                            context_key=f"{idx}:{sel}:{state.get('selected_exp','')}:{d_str}")
     chart = [{
         "t": b["t"],
         "co": round(b["co"], 2), "ch": round(b["ch"], 2), "cl": round(b["cl"], 2), "ce": round(b["cc"], 2),
@@ -1022,6 +1222,18 @@ def refresh_bars_and_signals():
         state["phase1"] = phase1
         state["zone_alert"] = z_msg
         state["trades_today"] = sig["trades"]
+        _hist=[t for t in pnl.get("history",[]) if t.get("out_t")!="OPEN"]
+        _cl=0
+        for _t in _hist:
+            if _t.get("pts",0)<=0: _cl+=1
+            else: break
+        _reason=""
+        if sig["trades"]>=3: _reason="max 3 trades/day reached"
+        elif _cl>=2: _reason="2 consecutive losses - stop"
+        elif pnl.get("net_rs",0)<=-2500: _reason="daily loss -2500 kill switch"
+        state["risk"].update({"blocked":bool(_reason),"reason":_reason,
+            "consecutive_losses":_cl,"net_rs":pnl.get("net_rs",0.0),
+            "trades_today":sig["trades"]})
         state["last_update"] = now_ist.strftime("%H:%M:%S IST (STOPPED)" if state["stopped"] else "%H:%M:%S IST (RUNNING)")
         auto_on = state["auto_trade"]
         pos = state["live_pos"]
@@ -1029,12 +1241,15 @@ def refresh_bars_and_signals():
         auto_st_on = state["auto_strike"]
 
     live_atm = int(round(sp_live / cfg["step"]) * cfg["step"])
-    if auto_st_on and not is_stopped and not pos and str(live_atm) in s_map and abs(live_atm - int(sel)) >= cfg["step"]:
+    _shift_thresh = 500 if idx == "SENSEX" else 150
+    _base = int(state.get("base_strike") or int(sel))
+    if auto_st_on and not is_stopped and not pos and str(live_atm) in s_map and abs(sp_live - _base) >= _shift_thresh and live_atm != int(sel):
         with lock:
             state["selected_strike"] = live_atm
+            state["base_strike"] = live_atm; state["base_spot"] = sp_live
             state["strike_trade_count"] = 0
             state["next_prod"] = "INTRA"
-            log_order(f"🔄 FUTURES MOVED ({sp_live:.1f}) -> AUTO STRIKE SHIFT {sel} -> {live_atm}")
+            log_order(f"🔄 {_shift_thresh}+ MOVE ({sp_live:.1f}) -> STRIKE SHIFT {sel} -> {live_atm}")
 
     if auto_on and not is_stopped:
         want_dir = sig["dir"]
@@ -1051,14 +1266,16 @@ def refresh_bars_and_signals():
                         log_order(f"🔄 1/2 DONE ON {sel} -> NEXT ORDER NORMAL (MARGIN)")
                     elif st_cnt >= 2:
                         itm_st = (live_atm - cfg["step"]) if closed_side == "CALL" else (live_atm + cfg["step"])
-                        if str(itm_st) in s_map and itm_st != int(sel):
+                        if abs(sp_live - int(state.get("base_strike") or int(sel))) >= (500 if idx=="SENSEX" else 150) and str(itm_st) in s_map and itm_st != int(sel):
                             state["selected_strike"] = itm_st
                             state["strike_trade_count"] = 0
                             state["next_prod"] = "INTRA"
                             log_order(f"🛡️ 2/2 DONE ON {sel} -> AUTO SHIFT TO ITM {itm_st} (INTRA)")
 
         prev_hm = bars[-2]["t"] if len(bars) >= 2 else cur_hm
-        if not pos and want_dir in (1, -1) and sig["time"] in (cur_hm, prev_hm) and state.get("last_order_hm") != sig["time"]:
+        _risk_blocked = bool(state.get("risk",{}).get("blocked")) or sig.get("trades",0) > 3
+        _sl_ok = 0 < float(sig.get("sl",0) or 0) < float(sig.get("entry",0) or 0)
+        if not pos and want_dir in (1, -1) and not _risk_blocked and _sl_ok and sig["time"] in (cur_hm, prev_hm) and state.get("last_order_hm") != sig["time"]:
             side_s = "CALL" if want_dir == 1 else "PUT"
             sec_s = str(pair["ce_id"] if want_dir == 1 else pair["pe_id"])
             with lock:
@@ -1078,6 +1295,7 @@ def worker():
                 state["last_update"] = f"Retry: {str(e)[:28]}"
         time.sleep(2.0)
 @app.route("/api/connect", methods=["POST"])
+@require_app_password
 def api_connect():
     tok = (request.json or dict()).get("token", "").strip()
     if not tok:
@@ -1101,6 +1319,7 @@ def api_connect():
         return jsonify({"ok": False})
 
 @app.route("/api/cfg", methods=["POST"])
+@require_app_password
 def api_cfg():
     d = request.json or dict()
     with lock:
@@ -1109,6 +1328,8 @@ def api_cfg():
                 log_order("⚠️ CLICK ▶️ START FIRST TO UNLOCK FROM STOP STATE")
                 return jsonify({"ok": False})
             state["auto_trade"] = bool(d["auto_trade"])
+            if state["auto_trade"]:
+                state["max_trades"] = 3  # automatic risk cap; lots forced to 1 in refresh
             state["start_hm"] = datetime.now(IST).strftime("%H:%M") if state["auto_trade"] else "09:15"
             log_order(f"MODE -> {'LIVE TRADE (REAL DHAN)' if state['auto_trade'] else 'PAPER TRADE (FULL DAY P&L)'}")
             return jsonify({"ok": True})
@@ -1144,6 +1365,7 @@ def api_cfg():
             state["selected_exp"] = str(d["exp"])
         if "strike" in d and int(d["strike"] or 0) > 0:
             state["selected_strike"] = int(d["strike"])
+            state["base_strike"] = int(d["strike"]); state["base_spot"] = state.get("spot",0.0)
             state["auto_strike"] = False
            
     if any(k in d for k in ("index", "exp", "strike")):
@@ -1153,6 +1375,7 @@ def api_cfg():
     return jsonify({"ok": True})
 
 @app.route("/api/reset", methods=["POST"])
+@require_app_password
 def api_reset():
     with lock:
         state["start_hm"] = "09:15" if not state["auto_trade"] else datetime.now(IST).strftime("%H:%M")
@@ -1166,6 +1389,7 @@ def api_reset():
     return jsonify({"ok": True})
 
 @app.route("/api/stop", methods=["POST"])
+@require_app_password
 def api_stop():
     with lock:
         state["auto_trade"] = False
@@ -1180,6 +1404,7 @@ def api_stop():
     return jsonify({"ok": True})
 
 @app.route("/api/start", methods=["POST"])
+@require_app_password
 def api_start():
     with lock:
         state["stopped"] = False
@@ -1247,6 +1472,7 @@ HTML += '<div id="tip"></div>'
 HTML += '<div id="modeStrip" class="mode-strip" style="background:#1e3a8a;color:#dbeafe">'
 HTML += '<span id="modeLabel">PAPER TRADE MODE - SIMULATED P&L ONLY (NO REAL ORDERS)</span>'
 HTML += '<span id="upd" style="font-size:10px"></span></div>'
+HTML += '<div id="authWarn" style="display:none;background:#7c2d12;color:#ffedd5;padding:6px 12px;font-size:11px;font-weight:800"></div>'
 HTML += '<div id="zoneStrip" class="mode-strip" style="display:none;background:#7c2d12;color:#ffedd5"></div>'
 HTML += '<div class="bar"><b>OpenTime</b>'
 HTML += '<input id="tok" type="password" placeholder="Dhan Token" style="width:105px">'
@@ -1300,13 +1526,16 @@ for _lbl, _id, _col in [("Call Last Close","callLast","#14b8a6"),("Put Last Clos
 HTML += '<div class="kpi simple-card"><span>MultiTrend</span><b id="mtLbl" style="font-size:15px">NEUTRAL</b></div>'
 HTML += '<div class="kpi simple-card market-card"><span>Market Trend</span><b style="font-size:15px;white-space:nowrap"><span id="mktLbl" style="display:inline">NEUTRAL</span> <span id="mktConf" style="display:inline;font-size:11px;color:var(--sub)">50%</span></b>'
 HTML += '<div style="font-size:11px;font-weight:800;white-space:nowrap">CE <span id="ceDots" style="display:inline">RRRRR</span> <span id="ceGR" style="display:inline">0G/5R</span> &nbsp; PE <span id="peDots" style="display:inline">RRRRR</span> <span id="peGR" style="display:inline">0G/5R</span></div></div></div>'
-HTML += '<div style="font-size:11px;font-weight:800;margin-top:6px">STR <span id="strVal">0.00</span> (<span id="strTrend">FLAT</span>, <span id="strRaise">NONE</span>) &nbsp;|&nbsp; Call Power <span id="callPow">0</span> &nbsp; Put Power <span id="putPow">0</span> &nbsp; <span id="powSent">Neutral</span></div>'
+HTML += '<div id="dirBig" style="font-size:26px;font-weight:900;text-align:center;margin-top:6px">WAIT</div>'
+HTML += '<div id="riskLine" style="font-size:11px;font-weight:800;text-align:center;color:var(--sub)"></div>'
+HTML += '<div style="font-size:11px;font-weight:800;margin-top:6px">STR-zero <span id="strZero">0.00</span> &nbsp;|&nbsp; STR <span id="strVal">0.00</span> (<span id="strTrend">FLAT</span>, <span id="strRaise">NONE</span>) &nbsp;|&nbsp; Call Power <span id="callPow">0</span> &nbsp; Put Power <span id="putPow">0</span> &nbsp; <span id="powSent">Neutral</span></div>'
 HTML += '<div id="powHist" style="font-size:10px;color:var(--sub);margin-top:2px"></div>'
-HTML += '<table style="margin-top:6px"><thead><tr><th>Strike</th><th>CE LTP</th><th>CE Trend</th><th>PE LTP</th><th>PE Trend</th><th>Meter</th></tr></thead><tbody id="strikeBody"></tbody></table>'
+HTML += '<table style="margin-top:6px"><thead><tr><th>Strike</th><th>CE LTP / Sellers SL</th><th>CE Trend</th><th>PE LTP / Sellers SL</th><th>PE Trend</th><th>Meter</th></tr></thead><tbody id="strikeBody"></tbody></table>'
 HTML += '<div class="profile-grid">'
 HTML += '<div class="kpi profile-card"><span>DEX Profile CE (approx, volume profile)</span><div id="dexCe" style="font-size:11px"></div></div>'
 HTML += '<div class="kpi profile-card"><span>DEX Profile PE (approx, volume profile)</span><div id="dexPe" style="font-size:11px"></div></div>'
 HTML += '<div class="kpi profile-card"><span id="domLbl" style="text-transform:none">DOM (approx, 15m candle volume split)</span><div id="domBox" style="font-size:11px"></div></div></div>'
+HTML += '<div id="pocHist" style="font-size:10px;color:var(--sub);margin-top:4px"></div>'
 HTML += '<div id="mktVotes" style="font-size:10px;color:var(--sub);margin-top:4px"></div></div>'
 HTML += '<div class="box" style="overflow-x:auto" id="scrollWrap"><canvas id="cv" height="270"></canvas>'
 HTML += '<div id="tsPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
@@ -1392,6 +1621,21 @@ function beep(freq, dur){
 }
 """
 HTML += """
+const _origFetch = window.fetch.bind(window);
+window.fetch = async (url, opts={}) => {
+  if(opts && opts.method === 'POST'){
+    opts.headers = Object.assign({}, opts.headers||{}, {'X-App-Password': sessionStorage.getItem('app_pw')||''});
+  }
+  let r = await _origFetch(url, opts);
+  if(r.status === 401){
+    const pw = prompt('Enter app password');
+    if(pw){ sessionStorage.setItem('app_pw', pw);
+      opts.headers = Object.assign({}, opts.headers||{}, {'X-App-Password': pw});
+      r = await _origFetch(url, opts);
+    }
+  }
+  return r;
+};
 async function conn(){
   const t = document.getElementById('tok').value.trim();
   if(!t){ alert('Please paste your Dhan Daily Token first'); return; }
@@ -1803,7 +2047,13 @@ HTML += """
     ppEl.innerText = fmtPow(pw.put_power); ppEl.style.color = (pw.put_power||0)>=0 ? '#10b981' : '#ef4444';
     document.getElementById('powSent').innerText = pw.sentiment || 'Neutral';
     document.getElementById('powHist').innerText = (pw.history||new Array()).map(h=>h.time+' CE '+fmtPow(h.call_power)+' / PE '+fmtPow(h.put_power)+' '+h.sentiment).join('  |  ');
-    document.getElementById('strikeBody').innerHTML = (ph.strike_table||new Array()).map(r=>'<tr'+(r.selected?' style="font-weight:800"':'')+'><td>'+r.strike+(r.selected?' *':'')+'</td><td>'+(r.ce_ltp||0).toFixed(2)+'</td><td>'+dotHtml(r.ce_dots)+'</td><td>'+(r.pe_ltp||0).toFixed(2)+'</td><td>'+dotHtml(r.pe_dots)+'</td><td>'+(r.meter||0).toFixed(2)+'</td></tr>').join('');
+    document.getElementById('strikeBody').innerHTML = (ph.strike_table||new Array()).map(r=>'<tr'+(r.selected?' style="font-weight:800"':'')+'><td>'+r.strike+(r.selected?' *':'')+'</td><td style="color:'+(r.ce_colour==='green'?'#10b981':'#ef4444')+'">'+(r.ce_ltp||0).toFixed(2)+' / '+(r.ce_sellers_sl||0).toFixed(2)+' '+(r.ce_arrow||'')+'</td><td>'+dotHtml(r.ce_dots)+'</td><td style="color:'+(r.pe_colour==='green'?'#10b981':'#ef4444')+'">'+(r.pe_ltp||0).toFixed(2)+' / '+(r.pe_sellers_sl||0).toFixed(2)+' '+(r.pe_arrow||'')+'</td><td>'+dotHtml(r.pe_dots)+'</td><td>'+(r.meter||0).toFixed(2)+'</td></tr>').join('');
+    const dirEl=document.getElementById('dirBig'); dirEl.innerText=ph.direction||'WAIT';
+    dirEl.style.color=(ph.direction||'').startsWith('CALL')?'#10b981':((ph.direction||'').startsWith('PUT')?'#ef4444':'#94a3b8');
+    document.getElementById('strZero').innerText=((ph.str_zero||{}).value||0).toFixed(2);
+    document.getElementById('pocHist').innerText='POC History: '+(ph.poc_history||new Array()).map(h=>h.time+' CALL '+h.call_poc+' PUT '+h.put_poc+' TLOC '+h.tloc).join(' | ');
+    const rk=d.risk||{}; document.getElementById('riskLine').innerText='Auto 1 lot | Max 3 trades | Stop 2 losses | Daily stop -2500'+(rk.blocked?' | BLOCKED: '+rk.reason:'')+' | Base strike '+(d.base_strike||'-');
+    const aw=document.getElementById('authWarn'); if(d.auth_warning){aw.style.display='block';aw.innerText='⚠️ '+d.auth_warning;} else aw.style.display='none';
     const dexRows = (rows,col) => (rows||new Array()).map(r=>'<div style="display:flex;align-items:center;gap:6px"><span style="width:52px;text-align:right">'+(r.price||0).toFixed(2)+'</span><span style="flex:1;background:var(--bar);height:9px;border-radius:3px"><span style="display:block;height:9px;border-radius:3px;background:'+col+';width:'+Math.min(100,(r.pct||0)*3)+'%"></span></span><span style="width:86px">'+fmtPow(r.volume)+' ('+(r.pct||0)+'%)</span></div>').join('') || '<div style="color:var(--sub)">No data</div>';
     const dx = ph.dex || {};
     document.getElementById('dexCe').innerHTML = dexRows(dx.ce,'#14b8a6') + '<div style="color:var(--sub);margin-top:2px">POC '+(dx.ce_poc||0).toFixed(2)+' | Total Vol '+fmtPow(dx.ce_total_vol)+'</div>';
