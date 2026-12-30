@@ -776,24 +776,35 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
             "dex":compute_dex(bars),"dom":compute_dom(bars)}
 
 def profit_trail_sl(entry_px, peak_px):
-    """10% stepped ratchet profit trail (Ramesh 30 Dec):
-    active after +30% premium profit. Trail SL sits 10% below the
-    peak premium (peak x 0.90) and ratchets UP only as the peak
-    rises -- every further ~10% rise in peak lifts the SL ~10%.
-    Trade continues while premium stays above trail SL; exit only
-    when premium falls to/below it. Floor: never below entry + 50%
-    of max profit. Returns 0.0 when inactive."""
+    """Stepped profit trail (Ramesh 30 Dec, corrected):
+    NOT a tight 10%-below-peak exit. Active after +30% premium
+    profit. The reference level sits 18% below peak (peak x 0.82,
+    e.g. entry 109.30 / peak 212.50 -> ~174), but the SL only
+    ratchets UP in discrete 10% steps from the first lock level
+    (first lock = activation peak x 0.82 = entry x 1.30 x 0.82;
+    levels = first_lock x 1.10^n). Between steps the SL stays put
+    and the trade continues; exit only when premium falls
+    to/below the stepped SL. Stepped level never exceeds
+    peak x 0.82, so exit distance is always >=18% below peak.
+    Replay also takes max() with the previous SL, so the SL
+    never decreases. Returns 0.0 when inactive."""
     if entry_px <= 0 or peak_px < entry_px * 1.30:
         return 0.0
-    return round(max(peak_px * 0.90, entry_px + 0.50 * (peak_px - entry_px)), 2)
+    import math
+    first_lock = entry_px * 1.30 * 0.82
+    # Highest 10% step at or below the 18%-below-peak reference.
+    steps = int(math.floor(math.log(peak_px * 0.82 / first_lock) / math.log(1.10) + 1e-9))
+    return round(first_lock * (1.10 ** max(0, steps)), 2)
 
 def profit_trail_next(entry_px, peak_px):
-    """Next 10% step: (next_trail_sl, peak_needed). SL rises another
-    10% when peak rises a further 10% above current peak."""
+    """Next 10% step: (next_trail_sl, peak_needed). The SL steps
+    up another 10% only when peak x 0.82 reaches that next level,
+    i.e. peak >= next_trail_sl / 0.82."""
     trail = profit_trail_sl(entry_px, peak_px)
     if trail <= 0:
         return 0.0, round(entry_px * 1.30, 2)
-    return round(trail * 1.10, 2), round(peak_px * 1.10, 2)
+    next_trail = round(trail * 1.10, 2)
+    return next_trail, round(next_trail / 0.82, 2)
 
 def evaluate_priority_signals(bars, is_sensex, lot_qty):
     if not bars:
@@ -1033,7 +1044,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
     locked_pts = round(max(sl_px, trail_sl) - entry_px, 2) if active_dir != 0 else 0.0
     peak_profit_pts = round(peak_px - entry_px, 2) if active_dir != 0 else 0.0
     next_trail_sl, next_peak = profit_trail_next(entry_px, peak_px) if active_dir != 0 else (0.0, 0.0)
-    trail_txt = f" | Peak ₹{peak_px:.2f} | Trail SL ₹{max(sl_px, trail_sl):.2f} (10% below peak, ratchets up) | Locked {locked_pts:+.1f}p | Next step SL ₹{next_trail_sl:.2f} at Peak ₹{next_peak:.2f}" if active_dir != 0 and trail_sl > 0 else (f" | Peak ₹{peak_px:.2f} | Trail starts at ₹{entry_px*1.30:.2f} (+30%)" if active_dir != 0 else "")
+    trail_txt = f" | Peak ₹{peak_px:.2f} | Trail SL ₹{max(sl_px, trail_sl):.2f} (18% below peak, steps up 10% slowly) | Locked {locked_pts:+.1f}p | Next step SL ₹{next_trail_sl:.2f} at Peak ₹{next_peak:.2f}" if active_dir != 0 and trail_sl > 0 else (f" | Peak ₹{peak_px:.2f} | Trail starts at ₹{entry_px*1.30:.2f} (+30%)" if active_dir != 0 else "")
 
     if active_dir == 1:
         open_pts = round(last_b["cc"] - entry_px, 2)
@@ -1073,7 +1084,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         "trail_sl": round(max(sl_px, trail_sl), 2) if active_dir != 0 else 0.0,
         "profit_trail_active": bool(trail_sl > 0),
         "locked_pts": locked_pts, "locked_rs": round(locked_pts * lot_qty, 0),
-        "trail_next_step_sl": next_trail_sl, "trail_next_peak": next_peak, "trail_rule": "SL = peak x 0.90, ratchets up in 10% steps, exit only below SL",
+        "trail_next_step_sl": next_trail_sl, "trail_next_peak": next_peak, "trail_rule": "SL steps up 10% at a time from first lock, always >=18% below peak, exit only below SL",
         "peak_profit_pts": peak_profit_pts,
         "ce_mid": ce_mid, "pe_mid": pe_mid, "orb_tgts": orb_tgts,
         "ce_vwap": round(ce_vw, 2), "pe_vwap": round(pe_vw, 2),
