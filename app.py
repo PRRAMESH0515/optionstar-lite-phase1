@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import math
 import threading
@@ -1664,6 +1665,73 @@ def load_chain_and_bars(idx_name, req_exp="", req_strike=0, reset_rotation=True)
         with lock:
             state["last_update"] = f"Err: {str(e)[:35]}"
 
+
+def apply_live_pnl(sig, pnl, ce_live, pe_live, lot_qty):
+    """Live P/L overlay from quote LTP (not 1m candle close).
+    Updates open/net P/L, banner pts and OPEN history row in place.
+    Realized pts = net - open is invariant under this overlay."""
+    try:
+        d = int(sig.get("dir", 0) or 0); entry = float(sig.get("entry", 0) or 0)
+        if d == 0 or entry <= 0 or lot_qty <= 0:
+            sig["open_pts"] = 0.0; sig["open_rs"] = 0.0
+            return sig, pnl
+        ltp = float(ce_live if d == 1 else pe_live)
+        if ltp <= 0:
+            return sig, pnl
+        realized = round(float(pnl.get("net_pts",0) or 0) - float(pnl.get("open_pts",0) or 0), 2)
+        open_pts = round(ltp - entry, 2)
+        net_pts = round(realized + open_pts, 2)
+        pnl["open_pts"] = open_pts; pnl["open_rs"] = round(open_pts*lot_qty,0)
+        pnl["net_pts"] = net_pts; pnl["net_rs"] = round(net_pts*lot_qty,0)
+        pnl["realized_pts"] = realized; pnl["live_ltp"] = round(ltp,2)
+        sig["open_pts"] = open_pts; sig["open_rs"] = pnl["open_rs"]
+        sig["live_ltp"] = round(ltp,2)
+        sig["peak"] = round(max(float(sig.get("peak",0) or 0), ltp),2)
+        sig["peak_profit_pts"] = round(sig["peak"]-entry,2)
+        sig["status"] = re.sub(r"\([+-]?\d+\.\d+p\)", f"({open_pts:+.1f}p)", str(sig.get("status","")), count=1)
+        for row in pnl.get("history",[]):
+            if row.get("out_t") == "OPEN":
+                row["out_px"] = round(ltp,2); row["pts"] = open_pts
+                row["rs"] = round(open_pts*lot_qty,0); row["peak"] = sig["peak"]
+                break
+    except Exception:
+        pass
+    return sig, pnl
+
+def fast_quote_worker():
+    """1s quote-only poll: live LTP + open P/L between full candle refreshes."""
+    while True:
+        try:
+            api = dhan_client["api"]
+            if api:
+                with lock:
+                    idx = state["index"]; sel = str(state["selected_strike"])
+                    pair = dict(state["strike_map"].get(sel, {}))
+                    stopped = state["stopped"]
+                    lots = state["sensex_lots"] if idx=="SENSEX" else state["nifty_lots"]
+                    if state.get("auto_trade"): lots = 1
+                cfg = INDEX_CFG[idx]
+                if pair.get("ce_id") and pair.get("pe_id"):
+                    raw_q = api.quote_data(securities={cfg["idx_exch"]:[int(cfg["spot_id"])], cfg["seg"]:[int(pair["ce_id"]), int(pair["pe_id"])]})
+                    q = raw_q.get("data",{}).get("data",{}) if isinstance(raw_q,dict) and isinstance(raw_q.get("data"),dict) else {}
+                    ce_live = float(q.get(cfg["seg"],{}).get(str(pair["ce_id"]),{}).get("last_price",0) or 0)
+                    pe_live = float(q.get(cfg["seg"],{}).get(str(pair["pe_id"]),{}).get("last_price",0) or 0)
+                    sp_live = float(q.get(cfg["idx_exch"],{}).get(cfg["spot_id"],{}).get("last_price",0) or 0)
+                    if ce_live>0 or pe_live>0:
+                        with lock:
+                            if ce_live>0: state["ce_ltp"]=ce_live
+                            if pe_live>0: state["pe_ltp"]=pe_live
+                            if sp_live>0: state["spot"]=sp_live
+                            state["ce_ltp_colour"]="green" if state.get("ce_open",0)>state["ce_ltp"] else "red"
+                            state["pe_ltp_colour"]="green" if state.get("pe_open",0)>state["pe_ltp"] else "red"
+                            if not stopped:
+                                apply_live_pnl(state["sig"], state["pnl"], state["ce_ltp"], state["pe_ltp"], lots*cfg["lot"])
+                                state["risk"]["net_rs"]=state["pnl"].get("net_rs",0.0)
+                            state["last_update"]=datetime.now(IST).strftime("%H:%M:%S IST (STOPPED)" if stopped else "%H:%M:%S IST (RUNNING)")
+        except Exception:
+            pass
+        time.sleep(1.0)
+
 def refresh_bars_and_signals():
     api = dhan_client["api"]
     with lock:
@@ -1756,6 +1824,7 @@ def refresh_bars_and_signals():
         "ce_ts": b.get("ce_ts", 0.0), "pe_ts": b.get("pe_ts", 0.0)
     } for b in bars]
 
+    apply_live_pnl(sig, pnl, ce_live, pe_live, lot_qty)
     if state["stopped"]:
         sig["status"] = f"🛑 STOPPED [{idx} {sel}] · CLICK ▶️ START TO BEGIN"
         sig["bg"] = "#991b1b"
@@ -1868,7 +1937,7 @@ def worker():
         except Exception as e:
             with lock:
                 state["last_update"] = f"Retry: {str(e)[:28]}"
-        time.sleep(2.0)
+        time.sleep(5.0)
 @app.route("/api/connect", methods=["POST"])
 @require_app_password
 def api_connect():
@@ -2616,10 +2685,11 @@ HTML += """
 
     const b = document.getElementById('banner');
     b.style.background = d.sig.bg; b.firstElementChild.innerText = String(d.sig.status||'').replace(/^(\\[[^\\]]+\\])(?:\\s+\\[[^\\]]+\\])+/, '$1');
-    if(d.sig.status !== lastStatus){
-      if(d.sig.status.includes('BUY')) beep(980, 0.25);
-      else if(lastStatus.includes('BUY')) beep(440, 0.25);
-      lastStatus = d.sig.status;
+    const _stKey=String(d.sig.status||'').replace(/\([+-]?[0-9.]+p\)/,'');
+    if(_stKey !== lastStatus){
+      if(_stKey.includes('BUY') && !lastStatus.includes('BUY')) beep(980, 0.25);
+      else if(lastStatus.includes('BUY') && !_stKey.includes('BUY')) beep(440, 0.25);
+      lastStatus = _stKey;
     }
 
     const slEl = document.getElementById('slKpi');
@@ -2752,7 +2822,7 @@ HTML += """
     draw(d);
   }catch(e){}
 }
-setInterval(poll, 1500);
+setInterval(poll, 1000);
 """
 HTML += '<' + '/script><' + '/body><' + '/html>'
 
@@ -2761,6 +2831,7 @@ def home():
     return render_template_string(HTML)
 
 threading.Thread(target=worker, daemon=True).start()
+threading.Thread(target=fast_quote_worker, daemon=True).start()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
