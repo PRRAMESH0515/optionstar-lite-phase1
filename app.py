@@ -72,7 +72,8 @@ state = {
         "status": "🛑 STOPPED · CLICK START TO BEGIN", "bg": "#991b1b", "dir": 0, "trades": 0,
         "entry": 0.0, "sl": 0.0, "sl_pts": 0.0, "peak": 0.0, "side": "", "time": "--:--", "trail_sl": 0.0, "profit_trail_active": False, "locked_pts": 0.0, "locked_rs": 0.0, "peak_profit_pts": 0.0, "swing_low": 0.0, "swing_sl": 0.0, "step_trail_sl": 0.0, "sl_source": "", "exit_reason": "", "last_exit_reason": "",
         "ce_mid": 0.0, "pe_mid": 0.0, "ce_vwap": 0.0, "pe_vwap": 0.0,
-        "ce_ts": 0.0, "pe_ts": 0.0, "pills": list(), "markers": list()
+        "ce_ts": 0.0, "pe_ts": 0.0, "pills": list(), "markers": list(),
+        "smi_hold": False, "smi_strong_dir": 0, "smi_label": "WAIT"
     },
     # Phase 1 (OptionStar-style approximations, additive only - see PHASE1_NOTES.md).
     # Existing fields above are unchanged so external monitors keep working.
@@ -105,6 +106,12 @@ state = {
                          "distance_pct": 0.0, "threshold_pts": 0.0,
                          "side": "", "colour": "", "message": "",
                          "time": "", "alerts": list()},
+        "smi": {"value": 0.0, "bias": 0.0, "bias_ema": 0.0, "bias_pct": 0,
+                "call_share": 50.0, "put_share": 50.0,
+                "volume_multiple": 1.0, "diamond": False, "diamond_dir": 0,
+                "recent_diamond_dir": 0, "diamond_age": None,
+                "diamond_time": "", "strong_dir": 0, "label": "WAIT",
+                "hold_dir": 0, "series": list()},
         # Phase 3 (additive): DEX volume profile + DOM approx.
         "dex": {"ce": list(), "pe": list(), "ce_poc": 0.0, "pe_poc": 0.0,
                 "ce_total_vol": 0, "pe_total_vol": 0, "net": 0},
@@ -878,6 +885,157 @@ def compute_power(bars):
             "sentiment": _sentiment(call_power, put_power),
             "method": "signed candle volume delta, selected strike (approx)"}
 
+def _bar_delta(b, leg):
+    """One-bar candle delta: volume*(close-open)/(high-low), clipped."""
+    ok, hk, lk, ck, vk = (("co","ch","cl","cc","cv") if leg=="ce"
+                          else ("po","ph","pl","pc","pv"))
+    o,c = float(b.get(ok,0) or 0), float(b.get(ck,0) or 0)
+    h,l = float(b.get(hk,c) or c), float(b.get(lk,c) or c)
+    vol = max(float(b.get(vk,0) or 0), 0.0)
+    rng = h - l
+    frac = ((c - o) / rng) if rng > 0 else 0.0
+    return max(-1.0, min(1.0, frac)) * vol
+
+def compute_smi_series(bars):
+    """SMI approx (Ramesh 30 Dec, OptionStar SMI bars).
+
+    Per 1-min bar, leg delta = candle delta (see _bar_delta).
+      bias = (CE delta - PE delta) / (|CE delta| + |PE delta|)  [-1..+1]
+      bias_ema = EMA(bias, alpha=1/3)  (OptionStar "SMI Bias EMA %")
+      call_share = (max(CE d,0)+max(-PE d,0)) / (|CE d|+|PE d|) %
+        -> CE aggressive buy + PE aggressive sell = Call 100% of
+           straddle; vice versa Put 100%. Shares sum to 100.
+      volume_multiple = straddle volume (CE+PE) vs avg of previous
+        20 bars (needs >=3 previous bars, else 1.0).
+      diamond = multiple >= 2.5 AND aggressive delta |bias| >= 0.50.
+        Green diamond (bias>0) = CALL boom bar, red = PUT boom bar
+        (30 Dec: 09:25 green diamonds Call 100%; 13:06 red 3.5x/2.5x
+        Put 100%, PE footprint delta +109K, price boomed; 13:08-13:10
+        no bars/diamond when delta neutral/negative, 13:12 neutral
+        filtered = no diamond despite Put bias).
+    Candle approx, not tick footprint; validate live vs OptionStar.
+    """
+    series = []; vols = []; ema = None
+    streak_dir = 0; streak = 0
+    for b in bars or []:
+        ce_d = _bar_delta(b, "ce"); pe_d = _bar_delta(b, "pe")
+        denom = abs(ce_d) + abs(pe_d)
+        bias = ((ce_d - pe_d) / denom) if denom > 0 else 0.0
+        ema = bias if ema is None else (bias / 3.0 + ema * 2.0 / 3.0)
+        call_share = ((max(ce_d,0.0) + max(-pe_d,0.0)) / denom * 100.0) if denom > 0 else 50.0
+        put_share = 100.0 - call_share
+        vol = max(float(b.get("cv",0) or 0),0.0) + max(float(b.get("pv",0) or 0),0.0)
+        prev = vols[-20:]
+        multiple = (vol / (sum(prev)/len(prev))) if len(prev) >= 3 and sum(prev) > 0 else 1.0
+        diamond = bool(multiple >= 2.5 and abs(bias) >= 0.50)
+        diamond_dir = (1 if bias > 0 else -1) if diamond else 0
+        # 100%-of-straddle streak (OptionStar "2-bar streak" label)
+        cur_streak_dir = 1 if call_share >= 90.0 else (-1 if put_share >= 90.0 else 0)
+        if cur_streak_dir and cur_streak_dir == streak_dir:
+            streak += 1
+        elif cur_streak_dir:
+            streak_dir = cur_streak_dir; streak = 1
+        else:
+            streak_dir = 0; streak = 0
+        series.append({
+            "t": str(b.get("t","") or ""),
+            "bias": round(bias,3), "bias_ema": round(ema,3),
+            "bias_pct": int(round(ema*100.0)),
+            "call_share": round(call_share,1), "put_share": round(put_share,1),
+            "volume": int(round(vol)), "volume_multiple": round(multiple,2),
+            "ce_delta": int(round(ce_d)), "pe_delta": int(round(pe_d)),
+            "diamond": diamond, "diamond_dir": diamond_dir,
+            "streak_dir": streak_dir, "streak": streak,
+        })
+        vols.append(vol)
+    return series
+
+def _smi_recent_diamond(series, idx=None, window=15):
+    """Most recent diamond within `window` bars ending at idx.
+    Returns (dir, age_bars, point); age 0 = diamond on this bar."""
+    if not series:
+        return 0, None, None
+    if idx is None:
+        idx = len(series) - 1
+    for age in range(0, window):
+        j = idx - age
+        if j < 0:
+            break
+        if series[j].get("diamond_dir"):
+            return series[j]["diamond_dir"], age, series[j]
+    return 0, None, None
+
+def _smi_strong_dir(point, recent_dir, sentiment,
+                    ce_last, ce_poc, ce_vwap, pe_last, pe_poc, pe_vwap):
+    """STRONG buy check (all must agree, Ramesh 30 Dec):
+    CE: green diamond (recent) + Call share >=70% + bias EMA >= +30%
+        + Power Call Buyers Strong + CE above POC and VWAP.
+    PE: red diamond (recent) + Put share >=70% + bias EMA <= -30%
+        + Power Put Buyers Strong + PE above POC and VWAP."""
+    if not point:
+        return 0
+    if (recent_dir == 1 and point.get("bias_ema",0) >= 0.30
+            and point.get("call_share",0) >= 70.0
+            and sentiment == "Call Buyers Strong"
+            and ce_poc > 0 and ce_vwap > 0
+            and ce_last >= ce_poc and ce_last > ce_vwap):  # >= POC: boom-bar volume can pull POC up to LTP itself
+        return 1
+    if (recent_dir == -1 and point.get("bias_ema",0) <= -0.30
+            and point.get("put_share",0) >= 70.0
+            and sentiment == "Put Buyers Strong"
+            and pe_poc > 0 and pe_vwap > 0
+            and pe_last >= pe_poc and pe_last > pe_vwap):
+        return -1
+    return 0
+
+def compute_smi(bars, legs=None, power=None):
+    """Current SMI + full bar series for the SMI bars chart.
+    Strong label uses recent diamond (<=15 bars) so it does not
+    flicker off the minute after the spike bar while bias/share/
+    Power/POC-VWAP still agree; entry in evaluate uses fresh
+    diamond on the entry bar only."""
+    empty = {"value": 0.0, "bias": 0.0, "bias_ema": 0.0, "bias_pct": 0,
+             "call_share": 50.0, "put_share": 50.0, "volume_multiple": 1.0,
+             "diamond": False, "diamond_dir": 0, "recent_diamond_dir": 0,
+             "diamond_age": None, "diamond_time": "", "diamond_multiple": 0.0,
+             "strong_dir": 0, "label": "WAIT", "hold_dir": 0,
+             "streak_dir": 0, "streak": 0, "series": list(),
+             "method": "candle delta bias EMA, straddle share, vol vs 20-bar avg (approx)"}
+    if not bars:
+        return empty
+    series = compute_smi_series(bars)
+    last = series[-1]
+    recent_dir, age, dpoint = _smi_recent_diamond(series)
+    legs = legs or {}
+    ce_last = float(legs.get("ce_last", bars[-1].get("cc",0)) or 0)
+    pe_last = float(legs.get("pe_last", bars[-1].get("pc",0)) or 0)
+    ce_vwap = float(legs.get("ce_vwap",0) or 0); ce_poc = float(legs.get("ce_poc",0) or 0)
+    pe_vwap = float(legs.get("pe_vwap",0) or 0); pe_poc = float(legs.get("pe_poc",0) or 0)
+    if not (ce_vwap and ce_poc):
+        ce_vwap, ce_poc = _leg_vwap_poc(bars, "ce")
+    if not (pe_vwap and pe_poc):
+        pe_vwap, pe_poc = _leg_vwap_poc(bars, "pe")
+    sentiment = (power or {}).get("sentiment") or _sentiment(
+        _signed_delta(bars,"ce"), _signed_delta(bars,"pe"))
+    strong = _smi_strong_dir(last, recent_dir, sentiment,
+                             ce_last, ce_poc, ce_vwap, pe_last, pe_poc, pe_vwap)
+    out = dict(empty)
+    out.update({
+        "value": last["bias_ema"], "bias": last["bias"],
+        "bias_ema": last["bias_ema"], "bias_pct": last["bias_pct"],
+        "call_share": last["call_share"], "put_share": last["put_share"],
+        "volume_multiple": last["volume_multiple"],
+        "diamond": last["diamond"], "diamond_dir": last["diamond_dir"],
+        "recent_diamond_dir": recent_dir, "diamond_age": age,
+        "diamond_time": dpoint["t"] if dpoint else "",
+        "diamond_multiple": dpoint["volume_multiple"] if dpoint else 0.0,
+        "strong_dir": strong, "hold_dir": strong,
+        "label": "STRONG CE BUY" if strong == 1 else ("STRONG PE BUY" if strong == -1 else "WAIT"),
+        "streak_dir": last["streak_dir"], "streak": last["streak"],
+        "series": series,
+    })
+    return out
+
 def compute_str_zero(bars):
     """MultiTrend from STR oscillator vs ZERO (Ramesh correction 30 Dec).
 
@@ -1216,6 +1374,7 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
             "strike_table":strike_table,"power":power,"cvd":_cvd,
             "cvd_alert":_cvd_alert,
             "retest_alert":compute_retest_alert(legs, minute),
+            "smi":compute_smi(bars, legs, power),
             "poc_method":poc_method,
             "tick_profile":{l:{"poc":tick_profile[l]["poc"],"ticks":tick_profile[l]["ticks"],"raw_total":int(tick_profile[l]["raw_total"]),"ready":bool(_tick_ready_map.get(l))} for l in ("ce","pe")} if tick_profile else {},
             "dex":_dex,"dom":compute_dom(bars)}
@@ -1316,6 +1475,12 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
     pills = list()
     markers = list()
     closed_trades = list()
+    # SMI strong-buy + hold (Ramesh 30 Dec): per-bar SMI + cumulative
+    # Power sentiment, replayed deterministically like other signals.
+    smi_series = compute_smi_series(bars)
+    _pow_ce_s = _signed_delta_series(bars, "ce")
+    _pow_pe_s = _signed_delta_series(bars, "pe")
+    smi_hold = False; smi_strong_i = 0
     last_idx = len(bars) - 1
     win_key = f"{state.get('selected_exp', '')}:{orb_hr}:{orb_min}:{orb_per}"
     today_iso = datetime.now(IST).strftime("%Y-%m-%d")
@@ -1374,6 +1539,11 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         pe_ts = 100.0 * math.tanh(pe_sm * 0.25)
         b["ce_ts"] = round(ce_ts, 2)
         b["pe_ts"] = round(pe_ts, 2)
+        _smi_recent_dir, _smi_age, _smi_dp = _smi_recent_diamond(smi_series, i)
+        _pow_sent_i = _sentiment(_pow_ce_s[i], _pow_pe_s[i])
+        smi_strong_i = _smi_strong_dir(smi_series[i], _smi_recent_dir, _pow_sent_i,
+                                       cc, ce_poc, ce_vw, pc, pe_poc, pe_vw)
+        smi_fresh_dir = smi_series[i]["diamond_dir"] if (smi_strong_i and _smi_age == 0) else 0
 
         ce_c_h.append(cc); pe_c_h.append(pc)
         ce_l_h.append(cl); pe_l_h.append(pl)
@@ -1413,8 +1583,8 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         _risk_ok = (trades_cnt < min(int(state.get("max_trades",3) or 3),3)
                     and _consec_losses < 2 and _net_rs_so_far > -2500)
         if is_confirmed and sess_ok and active_dir == 0 and _risk_ok:
-            ce_prio = "TS-X" if p4_ce else ("PX-X" if p1_ce else ("TS-UP" if p2_ce else ("TS-DN" if p3_ce else ("ORB" if p5_ce else ""))))
-            pe_prio = "TS-X" if p4_pe else ("PX-X" if p1_pe else ("TS-UP" if p2_pe else ("TS-DN" if p3_pe else ("ORB" if p5_pe else ""))))
+            ce_prio = "SMI" if smi_fresh_dir == 1 else ("TS-X" if p4_ce else ("PX-X" if p1_ce else ("TS-UP" if p2_ce else ("TS-DN" if p3_ce else ("ORB" if p5_ce else "")))))
+            pe_prio = "SMI" if smi_fresh_dir == -1 else ("TS-X" if p4_pe else ("PX-X" if p1_pe else ("TS-UP" if p2_pe else ("TS-DN" if p3_pe else ("ORB" if p5_pe else "")))))
 
             if ce_prio:
                 sw_lo = min(ce_l_h[max(0, i - 6):i + 1])
@@ -1422,7 +1592,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
                 sl_px = round(max(cc - max_sl_cap, min(sw_lo, vw_flr, cc - min_sl_buf)), 2)
                 init_sl_px = sl_px
                 active_dir = 1; trades_cnt += 1; last_act = i; is_strong = bool(p4_ce)
-                entry_px = cc; peak_px = cc; entry_t = ts; side = "CALL"; entry_idx = i; swing_low_px = 0.0; swing_sl_px = 0.0; step_trail_px = 0.0; sl_source = "initial"
+                entry_px = cc; peak_px = cc; entry_t = ts; side = "CALL"; entry_idx = i; swing_low_px = 0.0; swing_sl_px = 0.0; step_trail_px = 0.0; sl_source = "initial"; smi_hold = (smi_strong_i == 1)
                 r_pts = round(sl_px - cc, 1)
                 if mins >= st_mins:
                     pills.append({"t": ts, "txt": f"▲ BUY CALL ({ce_prio}) ₹{cc:.2f} | SL ₹{sl_px:.2f} ({r_pts:+.1f}p)", "clr": "#7e22ce" if p4_ce else "#10b981"})
@@ -1433,7 +1603,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
                 sl_px = round(max(pc - max_sl_cap, min(sw_lo, vw_flr, pc - min_sl_buf)), 2)
                 init_sl_px = sl_px
                 active_dir = -1; trades_cnt += 1; last_act = i; is_strong = bool(p4_pe)
-                entry_px = pc; peak_px = pc; entry_t = ts; side = "PUT"; entry_idx = i; swing_low_px = 0.0; swing_sl_px = 0.0; step_trail_px = 0.0; sl_source = "initial"
+                entry_px = pc; peak_px = pc; entry_t = ts; side = "PUT"; entry_idx = i; swing_low_px = 0.0; swing_sl_px = 0.0; step_trail_px = 0.0; sl_source = "initial"; smi_hold = (smi_strong_i == -1)
                 r_pts = round(sl_px - pc, 1)
                 if mins >= st_mins:
                     pills.append({"t": ts, "txt": f"▼ BUY PUT ({pe_prio}) ₹{pc:.2f} | SL ₹{sl_px:.2f} ({r_pts:+.1f}p)", "clr": "#7e22ce" if p4_pe else "#ef4444"})
@@ -1472,19 +1642,25 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
             # Step-trail exit needs CLOSE at/below step SL (not wick);
             # pre-trail initial SL keeps low-touch rule.
             sl_hit = ((cc <= sl_px) if trail_px > 0 else (cl <= sl_px)) and (bars_held >= 2)
-            vw_brk = (trail_px <= 0) and (not scalp_mode) and (bars_held >= 3) and ((cc < ce_vw and ce_ts <= 0) or ts_zero_pe)
-            if eod_exit or sl_hit or vw_brk:
+            # SMI hold: while SMI strong same direction, ignore VWAP/TS
+            # exit. Once hold activated, exit on opposite SMI diamond
+            # or Power flip (initial SL / step trail / EOD always kept).
+            if smi_strong_i == 1: smi_hold = True
+            smi_opp = smi_hold and bars_held >= 2 and smi_series[i]["diamond_dir"] == -1
+            pow_flip = smi_hold and bars_held >= 2 and _pow_sent_i in ("Put Buyers Strong", "Call Sellers Strong")
+            vw_brk = (trail_px <= 0) and (smi_strong_i != 1) and (not scalp_mode) and (bars_held >= 3) and ((cc < ce_vw and ce_ts <= 0) or ts_zero_pe)
+            if eod_exit or sl_hit or smi_opp or pow_flip or vw_brk:
                 ex_px = sl_px if sl_hit else cc
                 hit_lvl = "200%" if peak_px >= t200 else ("150%" if peak_px >= t150 else ("100%" if peak_px >= t100 else ("50%" if peak_px >= t50 else "SL")))
-                exit_reason = "eod_1515" if eod_exit else ("step_trail_close_below" if sl_hit and sl_source == "step" else ("initial_sl_low_touch" if sl_hit else "vwap_ts_break"))
+                exit_reason = "eod_1515" if eod_exit else ("step_trail_close_below" if sl_hit and sl_source == "step" else ("initial_sl_low_touch" if sl_hit else ("smi_opposite_diamond" if smi_opp else ("power_flip" if pow_flip else "vwap_ts_break"))))
                 last_exit_reason = exit_reason
-                ex_tag = "⏰ 3:15 EXIT" if eod_exit else ("🔒 PROFIT TRAIL" if sl_hit and sl_source == "step" else (f"🔒 ORB {hit_lvl} TRAIL" if sl_hit and ex_px > entry_px else ("🛑 SL" if sl_hit else "✖ VWAP/TS EXIT")))
+                ex_tag = "⏰ 3:15 EXIT" if eod_exit else ("🔒 PROFIT TRAIL" if sl_hit and sl_source == "step" else (f"🔒 ORB {hit_lvl} TRAIL" if sl_hit and ex_px > entry_px else ("🛑 SL" if sl_hit else ("◆ SMI OPPOSITE DIAMOND EXIT" if smi_opp else ("⚡ POWER FLIP EXIT" if pow_flip else "✖ VWAP/TS EXIT")))))
                 pts = round(ex_px - entry_px, 2)
                 if mins >= st_mins:
                     closed_trades.append({"in_t": entry_t, "out_t": ts, "side": "CALL", "sl_px": init_sl_px, "sl_p": round(init_sl_px - entry_px, 1), "in_px": entry_px, "out_px": ex_px, "pts": pts, "rs": round(pts * lot_qty, 0), "tag": ex_tag, "peak": round(peak_px,2), "trail_sl": round(sl_px,2), "locked_pts": round(sl_px-entry_px,2), "locked_rs": round((sl_px-entry_px)*lot_qty,0), "swing_low": swing_low_px, "swing_sl": swing_sl_px, "step_trail_sl": step_trail_px, "sl_source": sl_source, "exit_reason": exit_reason})
                     pills.append({"t": ts, "txt": f"{ex_tag} @ ₹{ex_px:.2f} ({pts:+.1f})", "clr": "#16a34a" if pts >= 0 else "#dc2626"})
                 markers.append({"idx": i, "px": ex_px, "lbl": f"✖ {pts:+.0f}", "clr": "#eab308", "above": True, "entry": entry_px, "sl": sl_px, "t": ts})
-                active_dir = 0; is_strong = False; last_act = i
+                active_dir = 0; is_strong = False; last_act = i; smi_hold = False
 
         elif active_dir == -1:
             peak_px = max(peak_px, ph)
@@ -1520,19 +1696,22 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
             # Step-trail exit needs CLOSE at/below step SL (not wick);
             # pre-trail initial SL keeps low-touch rule.
             sl_hit = ((pc <= sl_px) if trail_px > 0 else (pl <= sl_px)) and (bars_held >= 2)
-            vw_brk = (trail_px <= 0) and (not scalp_mode) and (bars_held >= 3) and ((pc < pe_vw and pe_ts <= 0) or ts_zero_ce)
-            if eod_exit or sl_hit or vw_brk:
+            if smi_strong_i == -1: smi_hold = True
+            smi_opp = smi_hold and bars_held >= 2 and smi_series[i]["diamond_dir"] == 1
+            pow_flip = smi_hold and bars_held >= 2 and _pow_sent_i in ("Call Buyers Strong", "Put Sellers Strong")
+            vw_brk = (trail_px <= 0) and (smi_strong_i != -1) and (not scalp_mode) and (bars_held >= 3) and ((pc < pe_vw and pe_ts <= 0) or ts_zero_ce)
+            if eod_exit or sl_hit or smi_opp or pow_flip or vw_brk:
                 ex_px = sl_px if sl_hit else pc
                 hit_lvl = "200%" if peak_px >= t200 else ("150%" if peak_px >= t150 else ("100%" if peak_px >= t100 else ("50%" if peak_px >= t50 else "SL")))
-                exit_reason = "eod_1515" if eod_exit else ("step_trail_close_below" if sl_hit and sl_source == "step" else ("initial_sl_low_touch" if sl_hit else "vwap_ts_break"))
+                exit_reason = "eod_1515" if eod_exit else ("step_trail_close_below" if sl_hit and sl_source == "step" else ("initial_sl_low_touch" if sl_hit else ("smi_opposite_diamond" if smi_opp else ("power_flip" if pow_flip else "vwap_ts_break"))))
                 last_exit_reason = exit_reason
-                ex_tag = "⏰ 3:15 EXIT" if eod_exit else ("🔒 PROFIT TRAIL" if sl_hit and sl_source == "step" else (f"🔒 ORB {hit_lvl} TRAIL" if sl_hit and ex_px > entry_px else ("🛑 SL" if sl_hit else "✖ VWAP/TS EXIT")))
+                ex_tag = "⏰ 3:15 EXIT" if eod_exit else ("🔒 PROFIT TRAIL" if sl_hit and sl_source == "step" else (f"🔒 ORB {hit_lvl} TRAIL" if sl_hit and ex_px > entry_px else ("🛑 SL" if sl_hit else ("◆ SMI OPPOSITE DIAMOND EXIT" if smi_opp else ("⚡ POWER FLIP EXIT" if pow_flip else "✖ VWAP/TS EXIT")))))
                 pts = round(ex_px - entry_px, 2)
                 if mins >= st_mins:
                     closed_trades.append({"in_t": entry_t, "out_t": ts, "side": "PUT", "sl_px": init_sl_px, "sl_p": round(init_sl_px - entry_px, 1), "in_px": entry_px, "out_px": ex_px, "pts": pts, "rs": round(pts * lot_qty, 0), "tag": ex_tag, "peak": round(peak_px,2), "trail_sl": round(sl_px,2), "locked_pts": round(sl_px-entry_px,2), "locked_rs": round((sl_px-entry_px)*lot_qty,0), "swing_low": swing_low_px, "swing_sl": swing_sl_px, "step_trail_sl": step_trail_px, "sl_source": sl_source, "exit_reason": exit_reason})
                     pills.append({"t": ts, "txt": f"{ex_tag} @ ₹{ex_px:.2f} ({pts:+.1f})", "clr": "#16a34a" if pts >= 0 else "#dc2626"})
                 markers.append({"idx": i, "px": ex_px, "lbl": f"✖ {pts:+.0f}", "clr": "#eab308", "above": True, "entry": entry_px, "sl": sl_px, "t": ts})
-                active_dir = 0; is_strong = False; last_act = i
+                active_dir = 0; is_strong = False; last_act = i; smi_hold = False
 
     last_b = bars[-1]
     open_pts = 0.0
@@ -1590,6 +1769,8 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         "trail_sl": round(sl_px, 2) if active_dir != 0 else 0.0,
         "swing_low": swing_low_px, "swing_sl": swing_sl_px,
         "step_trail_sl": step_trail_px, "sl_source": sl_source, "exit_reason": last_exit_reason, "last_exit_reason": last_exit_reason, "swing_display_only": True,
+        "smi_hold": bool(smi_hold and active_dir != 0), "smi_strong_dir": smi_strong_i,
+        "smi_label": "STRONG CE BUY" if smi_strong_i == 1 else ("STRONG PE BUY" if smi_strong_i == -1 else "WAIT"),
         "profit_trail_active": bool(trail_sl > 0),
         "locked_pts": locked_pts, "locked_rs": round(locked_pts * lot_qty, 0),
         "trail_next_step_sl": next_trail_sl, "trail_next_peak": next_peak, "trail_rule": "Profit trail active: exit only on CLOSE at/below 10% step trail SL or 15:15 EOD; swing SL display only until live-validated; VWAP/TS exit disabled once trail active",
@@ -2109,6 +2290,9 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
   .power-card.green { background:#065f46; border-color:#10b981; animation:cvdBlinkGreen 1s step-start infinite; }
   .power-card.neutral { background:var(--card); color:var(--txt); animation:none; }
   .power-card.neutral > span { color:var(--sub) !important; }
+  #smiStrong { font-size:24px; font-weight:900; text-align:center; margin:6px 0; padding:8px 10px; border-radius:8px; color:#94a3b8; }
+  #smiStrong.strong-ce { background:#065f46; color:#fff; animation:cvdBlinkGreen 1s step-start infinite; }
+  #smiStrong.strong-pe { background:#991b1b; color:#fff; animation:cvdBlinkRed 1s step-start infinite; }
   .kpi > span { font-size:10px; line-height:1.2; color:var(--sub); display:block; text-transform:uppercase; margin-bottom:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; } .kpi b { font-size:14px; line-height:1.25; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .box { margin:0 10px 8px; background:var(--card); border:1px solid var(--bdr); border-radius:8px; padding:10px; position:relative; }
   .pill { display:inline-block; padding:4px 8px; border-radius:5px; font-size:11px; font-weight:700; margin:2px; color:#fff; }
@@ -2202,8 +2386,12 @@ HTML += '<div style="font-size:11px;font-weight:800;white-space:nowrap">Call <sp
 HTML += '<div class="box" style="overflow-x:auto" id="scrollWrap"><canvas id="cv" height="270"></canvas>'
 HTML += '<div id="tsPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
 HTML += '<div style="font-size:10px;font-weight:800;color:#38bdf8;padding-left:10px">DUAL CE (BLUE) & PE (RED) TRENDSCALPER (-100 TO +100) - ZERO CROSSOVER DOTS</div>'
-HTML += '<canvas id="tsCv" height="145"></canvas></div></div>'
+HTML += '<canvas id="tsCv" height="145"></canvas></div>'
+HTML += '<div id="smiPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
+HTML += '<div style="font-size:10px;font-weight:800;color:#f59e0b;padding-left:10px">SMI BARS - <span style="color:#10b981">GREEN = CALL</span> / <span style="color:#ef4444">RED = PUT</span> - &#9670; = VOLUME SPIKE (x = multiple) &nbsp;<span id="smiLbl" style="color:var(--sub)"></span></div>'
+HTML += '<canvas id="smiCv" height="110"></canvas></div></div>'
 HTML += '<div id="dirBig" style="font-size:26px;font-weight:900;text-align:center;margin-top:6px">WAIT</div>'
+HTML += '<div id="smiStrong">SMI: WAIT</div>'
 HTML += '<div id="riskLine" style="font-size:11px;font-weight:800;text-align:center;color:var(--sub)"></div>'
 HTML += '<div style="font-size:11px;font-weight:800;margin-top:6px">STR-zero <span id="strZero">0.00</span> &nbsp;|&nbsp; STR <span id="strVal">0.00</span> (<span id="strTrend">FLAT</span>, <span id="strRaise">NONE</span>)</div>'
 HTML += '<div style="font-size:11px;font-weight:800;margin-top:8px">Power History</div>'
@@ -2528,6 +2716,7 @@ HTML += """
   }
 
   if(showTs) drawTs(d);
+  drawSmi(d);
   if(autoFollow && hoverIdx < 0) wrap.scrollLeft = wrap.scrollWidth;
 }
 """
@@ -2589,7 +2778,60 @@ function drawTs(d){
 }
 """
 HTML += """
-const cvEl = document.getElementById('cv'), tsCvEl = document.getElementById('tsCv'), tipEl = document.getElementById('tip'), wrapEl = document.getElementById('scrollWrap');
+function drawSmi(d){
+  const cv = document.getElementById('smiCv'), wrap = document.getElementById('scrollWrap');
+  if(!cv || !d.chart || d.chart.length < 2) return;
+  const series = ((d.phase1 || {}).smi || {}).series || new Array();
+  const byT = {}; series.forEach(p => { byT[p.t] = p; });
+  const w = Math.max(wrap.clientWidth - 16, d.chart.length * pxPerBar), h = 110, dpr = window.devicePixelRatio || 1;
+  cv.style.width = w + 'px'; cv.width = w * dpr; cv.height = h * dpr;
+  const ctx = cv.getContext('2d'); ctx.setTransform(dpr,0,0,dpr,0,0);
+  const toX = i => 12 + (i/(d.chart.length-1))*(w-78);
+  const zeroY = h/2, amp = h/2 - 20;
+  const toY = v => zeroY - Math.max(-1, Math.min(1, v || 0)) * amp;
+  ctx.setLineDash(new Array(4, 4)); ctx.strokeStyle = '#94a3b8'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(12, zeroY); ctx.lineTo(w - 66, zeroY); ctx.stroke(); ctx.setLineDash(new Array());
+  ctx.fillStyle = '#94a3b8'; ctx.font = 'bold 9px sans-serif';
+  ctx.fillText('+1', w - 64, toY(1) + 3); ctx.fillText('0', w - 64, zeroY + 3); ctx.fillText('-1', w - 64, toY(-1) + 3);
+  const bw = Math.max(3, Math.min(12, pxPerBar * 0.7));
+  d.chart.forEach((pt, i) => {
+    const p = byT[pt.t]; if(!p) return;
+    const x = toX(i), y = toY(p.bias);
+    ctx.fillStyle = (p.bias || 0) >= 0 ? '#10b981' : '#ef4444';
+    ctx.fillRect(x - bw/2, Math.min(y, zeroY), bw, Math.max(2, Math.abs(zeroY - y)));
+    if(p.diamond){
+      const dy = y, r = 6;
+      ctx.beginPath();
+      ctx.moveTo(x, dy - r); ctx.lineTo(x + r, dy); ctx.lineTo(x, dy + r); ctx.lineTo(x - r, dy); ctx.closePath();
+      ctx.fillStyle = (p.diamond_dir || 0) > 0 ? '#10b981' : '#ef4444'; ctx.fill();
+      ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.fillStyle = '#f59e0b'; ctx.font = 'bold 10px sans-serif';
+      const lbl = (p.volume_multiple || 0).toFixed(1) + 'x';
+      const ly = (p.diamond_dir || 0) > 0 ? Math.max(10, dy - r - 3) : Math.min(h - 4, dy + r + 11);
+      ctx.fillText(lbl, Math.min(Math.max(4, x - 10), w - 92), ly);
+    }
+  });
+  // Bias EMA gold line (OptionStar SMI Bias EMA)
+  ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 2; ctx.beginPath();
+  let started = false;
+  d.chart.forEach((pt, i) => {
+    const p = byT[pt.t]; if(!p) return;
+    if(!started){ ctx.moveTo(toX(i), toY(p.bias_ema)); started = true; }
+    else ctx.lineTo(toX(i), toY(p.bias_ema));
+  });
+  ctx.stroke();
+  if(!d.stopped){
+    const lx = toX(d.chart.length - 1);
+    ctx.setLineDash(new Array(3, 3)); ctx.strokeStyle = '#22c55e'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(lx, 6); ctx.lineTo(lx, h - 6); ctx.stroke(); ctx.setLineDash(new Array());
+  }
+  if(hoverIdx >= 0 && hoverIdx < d.chart.length){
+    const hx = toX(hoverIdx);
+    ctx.setLineDash(new Array(2, 2)); ctx.strokeStyle = '#38bdf8';
+    ctx.beginPath(); ctx.moveTo(hx, 6); ctx.lineTo(hx, h - 6); ctx.stroke(); ctx.setLineDash(new Array());
+  }
+}
+const cvEl = document.getElementById('cv'), tsCvEl = document.getElementById('tsCv'), smiCvEl = document.getElementById('smiCv'), tipEl = document.getElementById('tip'), wrapEl = document.getElementById('scrollWrap');
 wrapEl.addEventListener('scroll', () => {
   autoFollow = (wrapEl.scrollWidth - wrapEl.clientWidth - wrapEl.scrollLeft) < 80;
 });
@@ -2605,6 +2847,8 @@ function handleHover(clientX, clientY){
   const mk = (latestData.sig.markers || new Array()).find(m => Math.abs(m.idx - hoverIdx) <= 1);
   let html = '<b>Time: ' + pt.t + ' IST</b><br><span style="color:#10b981">CE: Rs ' + pt.ce + '</span> | <span style="color:#ef4444">PE: Rs ' + pt.pe + '</span>';
   html += '<br><span style="color:#38bdf8">CE TS: ' + pt.ce_ts + '</span> | <span style="color:#f43f5e">PE TS: ' + pt.pe_ts + '</span>';
+  const _smiPt = (((latestData.phase1 || {}).smi || {}).series || new Array()).find(p => p.t === pt.t);
+  if(_smiPt) html += '<br><span style="color:#f59e0b">SMI ' + (_smiPt.bias_pct >= 0 ? '+' : '') + _smiPt.bias_pct + '% | Call ' + _smiPt.call_share + '% / Put ' + _smiPt.put_share + '% | Vol ' + (_smiPt.volume_multiple || 0).toFixed(1) + 'x' + (_smiPt.diamond ? ' &#9670;' : '') + '</span>';
   if(mk){
     const rPts = (mk.sl - mk.entry).toFixed(1);
     html += '<br><span style="color:#a855f7"><b>' + mk.lbl + '</b> (' + mk.t + ')</span><br>Entry: <b>Rs ' + mk.entry + '</b> | SL: <b style="color:#f59e0b">Rs ' + mk.sl + ' (' + rPts + 'p)</b>';
@@ -2619,7 +2863,7 @@ function handleHover(clientX, clientY){
   tipEl.style.top = Math.max(8, clientY - 82) + 'px';
   draw(latestData);
 }
-new Array(cvEl, tsCvEl).forEach(el => {
+new Array(cvEl, tsCvEl, smiCvEl).forEach(el => { if(!el) return;
   el.addEventListener('mousemove', e => handleHover(e.clientX, e.clientY));
   el.addEventListener('touchstart', e => { if(e.touches.item(0)) handleHover(e.touches.item(0).clientX, e.touches.item(0).clientY); }, {passive:true});
   el.addEventListener('touchmove', e => { if(e.touches.item(0)) handleHover(e.touches.item(0).clientX, e.touches.item(0).clientY); }, {passive:true});
@@ -2784,6 +3028,18 @@ HTML += """
     csEl.innerText='CVD: '+csLbl+(cvd.label_since?' (since '+cvd.label_since+')':'');
     csEl.style.color=csLbl==='BUY CALL'?'#10b981':(csLbl==='BUY PUT'?'#ef4444':'#94a3b8');
     csEl.style.animation=csLbl==='WAIT'?'none':'cvdBlinkRed 1s step-start infinite';
+    const smi = ph.smi || {};
+    const smiEl = document.getElementById('smiStrong');
+    const smiShare = smi.strong_dir === 1 ? ('Call ' + Math.round(smi.call_share || 0) + '%') : ('Put ' + Math.round(smi.put_share || 0) + '%');
+    if(smi.strong_dir === 1 || smi.strong_dir === -1){
+      smiEl.className = smi.strong_dir === 1 ? 'strong-ce' : 'strong-pe';
+      smiEl.innerText = '\u25C6 ' + smi.label + ' \u00B7 ' + smiShare + ' of straddle \u00B7 ' + (smi.diamond_multiple || smi.volume_multiple || 0).toFixed(1) + 'x \u25C6 HOLD';
+    } else {
+      smiEl.className = '';
+      smiEl.style.color = (smi.bias_pct || 0) > 0 ? '#10b981' : ((smi.bias_pct || 0) < 0 ? '#ef4444' : '#94a3b8');
+      smiEl.innerText = 'SMI: ' + ((smi.bias_pct || 0) >= 0 ? 'Call bias +' : 'Put bias ') + (smi.bias_pct || 0) + '% \u00B7 Call ' + Math.round(smi.call_share || 50) + '% / Put ' + Math.round(smi.put_share || 50) + '%';
+    }
+    document.getElementById('smiLbl').innerText = 'Bias ' + ((smi.bias_pct || 0) >= 0 ? '+' : '') + (smi.bias_pct || 0) + '% | Call ' + Math.round(smi.call_share || 50) + '% / Put ' + Math.round(smi.put_share || 50) + '%' + (smi.diamond ? ' | \u25C6 ' + (smi.volume_multiple || 0).toFixed(1) + 'x' : '');
     const ca = ph.cvd_alert || {};
     const caEl = document.getElementById('cvdAlert');
     if(ca.active && ca.id && ca.id !== cvdDismissedId){
