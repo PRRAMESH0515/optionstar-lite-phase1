@@ -60,8 +60,7 @@ state = {
     "live_pos": None,
     "order_logs": list(),
     "last_update": "Paste Dhan Token & Click Connect",
-    "ce_ltp": 0.0,
-    "pe_ltp": 0.0,
+    "ce_ltp": 0.0, "pe_ltp": 0.0, "ce_open": 0.0, "pe_open": 0.0, "ce_ltp_colour": "red", "pe_ltp_colour": "red",
     "chart": list(),
     "pnl": {
         "net_pts": 0.0, "net_rs": 0.0, "wins": 0, "losses": 0,
@@ -1263,6 +1262,15 @@ def refresh_bars_and_signals():
         state["spot"] = sp_live
         state["ce_ltp"] = ce_live
         state["pe_ltp"] = pe_live
+        _ce_open = float(bars[0]["co"]) if bars else 0.0
+        _pe_open = float(bars[0]["po"]) if bars else 0.0
+        state["ce_open"] = round(_ce_open, 2); state["pe_open"] = round(_pe_open, 2)
+        # Ramesh rule: opening price > LTP = GREEN, else RED
+        state["ce_ltp_colour"] = "green" if _ce_open > ce_live else "red"
+        state["pe_ltp_colour"] = "green" if _pe_open > pe_live else "red"
+        if isinstance(phase1, dict):
+            phase1.setdefault("legs", {}).update({"ce_open": round(_ce_open,2), "pe_open": round(_pe_open,2),
+                "ce_ltp_colour": state["ce_ltp_colour"], "pe_ltp_colour": state["pe_ltp_colour"]})
         state["chart"] = chart
         state["sig"] = sig
         state["pnl"] = pnl
@@ -1558,11 +1566,11 @@ HTML += '<button onclick="zoomChart(0.75)" style="background:#334155">Z-</button
 HTML += '<button onclick="scrollNow()" style="background:#0f766e">NOW</button></div>'
 HTML += '<div id="banner" class="banner" style="background:#991b1b"><span>STOPPED - CLICK START TO BEGIN</span><span id="spotTxt" style="font-size:12px">SPOT: 0.00</span></div>'
 HTML += '<div class="grid">'
-HTML += '<div class="kpi"><span id="pnlTitle">PAPER NET P&L (PTS / RS)</span><b id="pnlKpi" style="color:#10b981">0.0 pts (Rs 0)</b></div>'
+HTML += '<div class="kpi"><span id="pnlTitle">PAPER NET P&L (PTS / RS)</span><b id="pnlKpi" style="color:#10b981">0.0 pts (Rs 0)</b><div id="trailInPnl" style="font-size:11px;font-weight:800;color:#f59e0b;margin-top:2px">Trail SL: - | Next 10% SL: -</div></div>'
 HTML += '<div class="kpi"><span>WIN / LOSS - OPEN P&L</span><b id="wlKpi">0W / 0L - Rs 0</b></div>'
 HTML += '<div class="kpi"><span>AUTO SWING-LOW SL (PTS)</span><b id="slKpi" style="color:#f59e0b">NONE</b></div>'
-HTML += '<div class="kpi"><span>CALL LTP / CE ORB MID</span><b id="ceKpi" style="color:#14b8a6">0.00 / 0.00</b></div>'
-HTML += '<div class="kpi"><span>PUT LTP / PE ORB MID</span><b id="peKpi" style="color:#f43f5e">0.00 / 0.00</b></div></div>'
+HTML += '<div class="kpi"><span>CALL LTP (Open) / CE ORB MID</span><b id="ceKpi" style="color:#14b8a6">0.00 / 0.00</b></div>'
+HTML += '<div class="kpi"><span>PUT LTP (Open) / PE ORB MID</span><b id="peKpi" style="color:#f43f5e">0.00 / 0.00</b></div></div>'
 # Phase 2 simple view: header cards + strike table + power (approx, display only)
 HTML += '<div class="box" id="phase1Box"><b style="font-size:11px;color:var(--sub)">SIMPLE VIEW - POC / TLOC / TREND / POWER (APPROX):</b>'
 HTML += '<div class="simple-grid">'
@@ -2044,8 +2052,14 @@ HTML += """
     pk.innerText = ((p.net_pts||0)>=0?'+':'') + (p.net_pts||0).toFixed(1) + ' pts (Rs ' + (p.net_rs||0) + ')';
     pk.style.color = (p.net_pts||0) >= 0 ? '#10b981' : '#ef4444';
     document.getElementById('wlKpi').innerText = (p.wins||0) + 'W / ' + (p.losses||0) + 'L - Open Rs ' + (p.open_rs||0);
-    document.getElementById('ceKpi').innerText = 'Rs ' + d.ce_ltp.toFixed(2) + ' / Rs ' + d.sig.ce_mid.toFixed(2);
-    document.getElementById('peKpi').innerText = 'Rs ' + d.pe_ltp.toFixed(2) + ' / Rs ' + d.sig.pe_mid.toFixed(2);
+    const _sg=d.sig||{};
+    const _trail=(_sg.trail_sl||p.trail_sl||0), _next=(_sg.trail_next_step_sl||p.trail_next_step_sl||0), _npeak=(_sg.trail_next_peak||p.trail_next_peak||0);
+    document.getElementById('trailInPnl').innerText = _trail>0 ? ('Trail SL: Rs '+_trail.toFixed(2)+' | Locked '+((_sg.locked_pts||p.locked_pts||0)>=0?'+':'')+(_sg.locked_pts||p.locked_pts||0)+'p | Next 10% SL: Rs '+_next.toFixed(2)+' at Peak Rs '+_npeak.toFixed(2)) : 'Trail SL: - | Next 10% SL: -';
+    const _co=(d.ce_open||((d.chart||[])[0]||{}).co||0), _po=(d.pe_open||((d.chart||[])[0]||{}).po||0);
+    const _cc=_co>d.ce_ltp?'#10b981':'#ef4444', _pc=_po>d.pe_ltp?'#10b981':'#ef4444';
+    const _ce=document.getElementById('ceKpi'), _pe=document.getElementById('peKpi');
+    _ce.innerText='Rs '+d.ce_ltp.toFixed(2)+' (Open '+_co.toFixed(2)+') / Rs '+d.sig.ce_mid.toFixed(2); _ce.style.color=_cc;
+    _pe.innerText='Rs '+d.pe_ltp.toFixed(2)+' (Open '+_po.toFixed(2)+') / Rs '+d.sig.pe_mid.toFixed(2); _pe.style.color=_pc;
 
     const es = document.getElementById('exp'), ss = document.getElementById('st');
     const expKey = d.expiries.join(',');
@@ -2083,8 +2097,9 @@ HTML += """
     document.getElementById('mktVotes').innerText = (mk.votes||new Array()).map(v=>v.name+': '+(v.vote>0?'+':'')+v.vote).join(' | ');
     // Phase 2 simple view fields
     const lg = ph.legs || {};
-    document.getElementById('callLast').innerText = (lg.ce_last!=null?lg.ce_last:(d.ce_ltp||0)).toFixed(2);
-    document.getElementById('putLast').innerText = (lg.pe_last!=null?lg.pe_last:(d.pe_ltp||0)).toFixed(2);
+    const _cl=document.getElementById('callLast'), _pl=document.getElementById('putLast');
+    _cl.innerText=(lg.ce_last!=null?lg.ce_last:(d.ce_ltp||0)).toFixed(2); _cl.style.color=((lg.ce_open||d.ce_open||0)>(d.ce_ltp||0))?'#10b981':'#ef4444';
+    _pl.innerText=(lg.pe_last!=null?lg.pe_last:(d.pe_ltp||0)).toFixed(2); _pl.style.color=((lg.pe_open||d.pe_open||0)>(d.pe_ltp||0))?'#10b981':'#ef4444';
     document.getElementById('callPoc').innerText = (ph.ce_poc||0).toFixed(2);
     document.getElementById('putPoc').innerText = (ph.pe_poc||0).toFixed(2);
     const pw = ph.power || {};
