@@ -94,7 +94,8 @@ state = {
                   "history": list()},
         "cvd": {"ce": 0, "pe": 0, "ce_change_5": 0, "pe_change_5": 0,
                 "ce_colour": "red", "pe_colour": "red",
-                "ce_trend": "FLAT", "pe_trend": "FLAT"},
+                "ce_trend": "FLAT", "pe_trend": "FLAT",
+                "signal_label": "WAIT", "label_since": ""},
         "cvd_alert": {"active": False, "id": "", "leg": "", "direction": "",
                       "message": "", "time": "", "value": 0, "prev_value": 0,
                       "ce": None, "pe": None},
@@ -556,11 +557,46 @@ def _signed_delta_series(bars, leg):
         series.append(int(round(total)))
     return series or [0]
 
+def _cvd_delta_series(bars, leg):
+    """CVD series using standard candle-delta approximation.
+
+    Per bar delta = volume * (close-open)/(high-low), clipped to
+    [-volume, +volume]. A full-body candle counts full volume, a doji
+    counts ~0 - unlike the old sign x (0.5..1.0) weight which assigned
+    at least half of every candle to one side and inflated CVD hugely
+    (30 Dec: ours PE +2.53Cr vs Dhan TradingCharts +6,59,945, and the
+    zero-cross showed 11:56 vs Dhan ~11:05 because the morning negative
+    pile was overstated). Tick CVD nets buy/sell inside the candle, so
+    magnitude is still approx, but scale/cross timing are far closer.
+    Power keeps the old signed-delta scale separately (OptionStar
+    comparison); CVD and Power are no longer identical values.
+    """
+    ok, hk, lk, ck, vk = (("co","ch","cl","cc","cv") if leg=="ce"
+                          else ("po","ph","pl","pc","pv"))
+    total = 0.0; series = []
+    for b in bars or []:
+        o,c = float(b.get(ok,0) or 0), float(b.get(ck,0) or 0)
+        h,l = float(b.get(hk,c) or c), float(b.get(lk,c) or c)
+        vol = max(float(b.get(vk,0) or 0), 0.0)
+        rng = h - l
+        frac = ((c - o) / rng) if rng > 0 else 0.0
+        frac = max(-1.0, min(1.0, frac))
+        total += frac * vol
+        series.append(int(round(total)))
+    return series or [0]
+
+def _cvd_signal_label(ce, pe):
+    """Ramesh rule: CALL CVD below zero + PUT CVD above zero = BUY PUT;
+    vice versa BUY CALL; both same side / zero = WAIT."""
+    if ce < 0 and pe > 0: return "BUY PUT"
+    if ce > 0 and pe < 0: return "BUY CALL"
+    return "WAIT"
+
 def compute_cvd(bars):
     """CE/PE CVD (Cumulative Volume Delta), session cumulative.
 
-    Same signed candle delta as Power (close vs open sign, flat =
-    tick rule vs previous close, weight 0.5+0.5*|body|/range), shown
+    Standard candle delta volume*(close-open)/(high-low) (see
+    _cvd_delta_series; Power keeps its own separate scale), shown
     as its own line so flow can be read directly: CVD rising = buyers
     aggressive in that leg, falling = sellers aggressive. 30 Dec
     TradingCharts check: PUT CVD turned positive/rising after 11:00
@@ -573,10 +609,11 @@ def compute_cvd(bars):
         return {"ce": 0, "pe": 0, "ce_change_5": 0, "pe_change_5": 0,
                 "ce_colour": "red", "pe_colour": "red",
                 "ce_trend": "FLAT", "pe_trend": "FLAT",
-                "method": "signed candle volume delta, selected strike (approx)"}
-    out = {"method": "signed candle volume delta, selected strike (approx)"}
+                "signal_label": "WAIT", "label_since": "",
+                "method": "candle delta vol*(close-open)/(high-low), selected strike (approx vs tick CVD)"}
+    out = {"method": "candle delta vol*(close-open)/(high-low), selected strike (approx vs tick CVD)"}
     for leg in ("ce", "pe"):
-        series = _signed_delta_series(bars, leg)
+        series = _cvd_delta_series(bars, leg)
         now = series[-1]
         ago = series[-6] if len(series) > 5 else 0
         change = now - ago
@@ -584,6 +621,16 @@ def compute_cvd(bars):
         out[leg + "_change_5"] = change
         out[leg + "_colour"] = "green" if now >= 0 else "red"
         out[leg + "_trend"] = "RISING" if change > 0 else ("FALLING" if change < 0 else "FLAT")
+    out["signal_label"] = _cvd_signal_label(out.get("ce",0), out.get("pe",0))
+    # When did the current label start? Replay both series.
+    ce_s, pe_s = _cvd_delta_series(bars,"ce"), _cvd_delta_series(bars,"pe")
+    since = ""
+    for i in range(len(ce_s)):
+        if _cvd_signal_label(ce_s[i], pe_s[i]) == out["signal_label"]:
+            if not since: since = str(bars[i].get("t","") or "")
+        else:
+            since = ""
+    out["label_since"] = since if out["signal_label"] != "WAIT" else ""
     return out
 
 def compute_cvd_alert(bars):
@@ -606,7 +653,7 @@ def compute_cvd_alert(bars):
     names = {"ce": "CALL", "pe": "PUT"}
     latest = {}
     for leg in ("ce", "pe"):
-        series = _signed_delta_series(bars, leg)
+        series = _cvd_delta_series(bars, leg)
         for i in range(1, len(series)):
             prev, cur = series[i - 1], series[i]
             if prev < 0 <= cur:
@@ -1697,7 +1744,13 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
   .simple-card { padding:7px 9px; }
   .profile-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); align-items:stretch; gap:6px; margin-top:6px; }
   .profile-card { padding:8px 10px; justify-content:flex-start; }
-  @media(min-width:980px){ .simple-grid { grid-template-columns:repeat(8,minmax(0,1fr)); } .market-card { grid-column:span 2; } }
+  @media(min-width:980px){ .simple-grid { grid-template-columns:repeat(10,minmax(0,1fr)); } .market-card { grid-column:span 2; } .power-card { grid-column:span 2; } }
+  .power-card { color:#fff; text-align:center; align-items:center; }
+  .power-card > span { color:rgba(255,255,255,0.85) !important; }
+  .power-card.red { background:#991b1b; border-color:#ef4444; animation:cvdBlinkRed 1s step-start infinite; }
+  .power-card.green { background:#065f46; border-color:#10b981; animation:cvdBlinkGreen 1s step-start infinite; }
+  .power-card.neutral { background:var(--card); color:var(--txt); animation:none; }
+  .power-card.neutral > span { color:var(--sub) !important; }
   .kpi > span { font-size:10px; line-height:1.2; color:var(--sub); display:block; text-transform:uppercase; margin-bottom:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; } .kpi b { font-size:14px; line-height:1.25; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .box { margin:0 10px 8px; background:var(--card); border:1px solid var(--bdr); border-radius:8px; padding:10px; position:relative; }
   .pill { display:inline-block; padding:4px 8px; border-radius:5px; font-size:11px; font-weight:700; margin:2px; color:#fff; }
@@ -1783,17 +1836,21 @@ for _lbl, _id, _col in [("Call Last Close","callLast","#14b8a6"),("Put Last Clos
     HTML += '<div class="kpi simple-card"><span>' + _lbl + '</span><b id="' + _id + '" style="color:' + _col + ';font-size:16px">0.00</b></div>'
 HTML += '<div class="kpi simple-card"><span>MultiTrend</span><b id="mtLbl" style="font-size:15px">NEUTRAL</b></div>'
 HTML += '<div class="kpi simple-card market-card"><span>Market Trend</span><b style="font-size:15px;white-space:nowrap"><span id="mktLbl" style="display:inline">NEUTRAL</span> <span id="mktConf" style="display:inline;font-size:11px;color:var(--sub)">50%</span></b>'
-HTML += '<div style="font-size:11px;font-weight:800;white-space:nowrap">CE <span id="ceDots" style="display:inline">RRRRR</span> <span id="ceGR" style="display:inline">0G/5R</span> &nbsp; PE <span id="peDots" style="display:inline">RRRRR</span> <span id="peGR" style="display:inline">0G/5R</span></div></div></div>'
+HTML += '<div style="font-size:11px;font-weight:800;white-space:nowrap">CE <span id="ceDots" style="display:inline">RRRRR</span> <span id="ceGR" style="display:inline">0G/5R</span> &nbsp; PE <span id="peDots" style="display:inline">RRRRR</span> <span id="peGR" style="display:inline">0G/5R</span></div></div>'
+# Power box right after Market Trend: red blink = Put Buyers Strong, green blink = Call Buyers Strong
+HTML += '<div class="kpi simple-card power-card neutral" id="powerCard"><span>Power</span><b id="powSent" style="font-size:15px;white-space:nowrap">Neutral</b>'
+HTML += '<div style="font-size:11px;font-weight:800;white-space:nowrap">Call <span id="callPow" style="display:inline">0</span> &nbsp; Put <span id="putPow" style="display:inline">0</span></div></div></div>'
 HTML += '<div class="box" style="overflow-x:auto" id="scrollWrap"><canvas id="cv" height="270"></canvas>'
 HTML += '<div id="tsPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
 HTML += '<div style="font-size:10px;font-weight:800;color:#38bdf8;padding-left:10px">DUAL CE (BLUE) & PE (RED) TRENDSCALPER (-100 TO +100) - ZERO CROSSOVER DOTS</div>'
 HTML += '<canvas id="tsCv" height="145"></canvas></div></div>'
 HTML += '<div id="dirBig" style="font-size:26px;font-weight:900;text-align:center;margin-top:6px">WAIT</div>'
 HTML += '<div id="riskLine" style="font-size:11px;font-weight:800;text-align:center;color:var(--sub)"></div>'
-HTML += '<div style="font-size:11px;font-weight:800;margin-top:6px">STR-zero <span id="strZero">0.00</span> &nbsp;|&nbsp; STR <span id="strVal">0.00</span> (<span id="strTrend">FLAT</span>, <span id="strRaise">NONE</span>) &nbsp;|&nbsp; Call Power <span id="callPow">0</span> &nbsp; Put Power <span id="putPow">0</span> &nbsp; <span id="powSent">Neutral</span></div>'
+HTML += '<div style="font-size:11px;font-weight:800;margin-top:6px">STR-zero <span id="strZero">0.00</span> &nbsp;|&nbsp; STR <span id="strVal">0.00</span> (<span id="strTrend">FLAT</span>, <span id="strRaise">NONE</span>)</div>'
 HTML += '<div style="font-size:11px;font-weight:800;margin-top:8px">Power History</div>'
 HTML += '<table style="margin-top:4px"><thead><tr><th>Time</th><th>Call Power</th><th>Put Power</th><th>Sentiment</th></tr></thead><tbody id="powHistBody"></tbody></table>'
 HTML += '<div style="font-size:11px;font-weight:800;margin-top:4px">CVD CE <span id="cvdCe">0</span> <span id="cvdCeCh" style="color:var(--sub);font-weight:600"></span> &nbsp;|&nbsp; CVD PE <span id="cvdPe">0</span> <span id="cvdPeCh" style="color:var(--sub);font-weight:600"></span></div>'
+HTML += '<div id="cvdSignal" style="font-size:22px;font-weight:900;text-align:center;margin:6px 0;color:#94a3b8">CVD: WAIT</div>'
 HTML += '<table style="margin-top:6px"><thead><tr><th>Strike</th><th>CE LTP / Sellers SL</th><th>CE Trend</th><th>PE LTP / Sellers SL</th><th>PE Trend</th><th>Meter</th></tr></thead><tbody id="strikeBody"></tbody></table>'
 HTML += '<div class="profile-grid" id="profileGrid">'
 HTML += '<div class="kpi profile-card" id="dexCardCe"><span>DEX Profile CE (approx, volume profile)</span><div id="dexCe" style="font-size:11px"></div></div>'
@@ -2338,9 +2395,17 @@ HTML += """
     const pw = ph.power || {};
     const fmtPow = v => (v||0).toLocaleString('en-IN');
     const cpEl = document.getElementById('callPow'), ppEl = document.getElementById('putPow');
-    cpEl.innerText = fmtPow(pw.call_power); cpEl.style.color = (pw.call_power||0)>=0 ? '#10b981' : '#ef4444';
-    ppEl.innerText = fmtPow(pw.put_power); ppEl.style.color = (pw.put_power||0)>=0 ? '#10b981' : '#ef4444';
-    document.getElementById('powSent').innerText = pw.sentiment || 'Neutral';
+    cpEl.innerText = fmtPow(pw.call_power);
+    ppEl.innerText = fmtPow(pw.put_power);
+    const powSentTxt = pw.sentiment || 'Neutral';
+    document.getElementById('powSent').innerText = powSentTxt;
+    // Power box colour/blink by market structure: Put Buyers/Call Sellers = red, Call Buyers/Put Sellers = green
+    const powCard = document.getElementById('powerCard');
+    const powCls = (powSentTxt==='Put Buyers Strong'||powSentTxt==='Call Sellers Strong') ? 'red'
+                 : (powSentTxt==='Call Buyers Strong'||powSentTxt==='Put Sellers Strong') ? 'green' : 'neutral';
+    powCard.className = 'kpi simple-card power-card ' + powCls;
+    cpEl.style.color = powCls==='neutral' ? ((pw.call_power||0)>=0 ? '#10b981' : '#ef4444') : '#ffffff';
+    ppEl.style.color = powCls==='neutral' ? ((pw.put_power||0)>=0 ? '#10b981' : '#ef4444') : '#ffffff';
     document.getElementById('powHistBody').innerHTML = (pw.history||new Array()).slice(0,10).map(h=>'<tr><td>'+h.time+'</td><td style="color:'+((h.call_power||0)>=0?'#10b981':'#ef4444')+'"><b>'+fmtPow(h.call_power)+'</b> <span style="color:var(--sub);font-size:10px">('+((h.call_change_pct||0)>=0?'+':'')+(h.call_change_pct||0)+'%)</span></td><td style="color:'+((h.put_power||0)>=0?'#10b981':'#ef4444')+'"><b>'+fmtPow(h.put_power)+'</b> <span style="color:var(--sub);font-size:10px">('+((h.put_change_pct||0)>=0?'+':'')+(h.put_change_pct||0)+'%)</span></td><td>'+h.sentiment+'</td></tr>').join('') || '<tr><td colspan="4" style="color:var(--sub)">No data yet</td></tr>';
     const cvd = ph.cvd || {};
     const cvdCeEl=document.getElementById('cvdCe'), cvdPeEl=document.getElementById('cvdPe');
@@ -2348,6 +2413,10 @@ HTML += """
     cvdPeEl.innerText=fmtPow(cvd.pe); cvdPeEl.style.color=(cvd.pe||0)>=0?'#10b981':'#ef4444';
     document.getElementById('cvdCeCh').innerText='(5m '+((cvd.ce_change_5||0)>=0?'+':'')+fmtPow(cvd.ce_change_5)+' '+(cvd.ce_trend||'FLAT')+')';
     document.getElementById('cvdPeCh').innerText='(5m '+((cvd.pe_change_5||0)>=0?'+':'')+fmtPow(cvd.pe_change_5)+' '+(cvd.pe_trend||'FLAT')+')';
+    const csEl=document.getElementById('cvdSignal'); const csLbl=cvd.signal_label||'WAIT';
+    csEl.innerText='CVD: '+csLbl+(cvd.label_since?' (since '+cvd.label_since+')':'');
+    csEl.style.color=csLbl==='BUY CALL'?'#10b981':(csLbl==='BUY PUT'?'#ef4444':'#94a3b8');
+    csEl.style.animation=csLbl==='WAIT'?'none':'cvdBlinkRed 1s step-start infinite';
     const ca = ph.cvd_alert || {};
     const caEl = document.getElementById('cvdAlert');
     if(ca.active && ca.id && ca.id !== cvdDismissedId){
