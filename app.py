@@ -901,13 +901,26 @@ def compute_smi_series(bars):
 
     Per 1-min bar, leg delta = candle delta (see _bar_delta).
       bias = (CE delta - PE delta) / (|CE delta| + |PE delta|)  [-1..+1]
-      bias_ema = EMA(bias, alpha=1/3)  (OptionStar "SMI Bias EMA %")
-      call_share = (max(CE d,0)+max(-PE d,0)) / (|CE d|+|PE d|) %
+      bias_ema = EMA(bias, alpha=0.1, seeded 0)  (OptionStar
+        "SMI Bias EMA %"). Slow EMA + bar threshold below stop the
+        green/red every-minute flipping seen 30 Dec 15:15 (raw-bias
+        bars) vs OptionStar stable green diamond morning.
+      call_share raw = (max(CE d,0)+max(-PE d,0)) / (|CE d|+|PE d|) %
         -> CE aggressive buy + PE aggressive sell = Call 100% of
-           straddle; vice versa Put 100%. Shares sum to 100.
+           straddle; vice versa Put 100%. Displayed call_share is
+           EMA(alpha=0.1, seeded 50) of raw, put_share = 100 -
+           call_share exactly (after rounding), so Call+Put=100
+           always in state, header, label and tooltip. (30 Dec bug:
+           UI `put_share || 50` turned a real 0% into 50%, showing
+           impossible Call 100% / Put 50%.)
+      bar_dir: +1 only if bias_ema >= +0.30, -1 only if <= -0.30,
+        else 0 neutral (grey/no bar, like OptionStar filtered bars).
+        Bars draw bias_ema, never raw bias.
       volume_multiple = straddle volume (CE+PE) vs avg of previous
         20 bars (needs >=3 previous bars, else 1.0).
-      diamond = multiple >= 2.5 AND aggressive delta |bias| >= 0.50.
+      diamond = multiple >= 2.5 AND |bias| >= 0.50 AND bias_ema
+        same sign with |bias_ema| >= 0.30 (no diamond against the
+        stable trend on one noisy minute).
         Green diamond (bias>0) = CALL boom bar, red = PUT boom bar
         (30 Dec: 09:25 green diamonds Call 100%; 13:06 red 3.5x/2.5x
         Put 100%, PE footprint delta +109K, price boomed; 13:08-13:10
@@ -915,33 +928,52 @@ def compute_smi_series(bars):
         filtered = no diamond despite Put bias).
     Candle approx, not tick footprint; validate live vs OptionStar.
     """
-    series = []; vols = []; ema = None
-    streak_dir = 0; streak = 0
+    series = []; vols = []; ema = 0.0; share_ema = 50.0
+    streak_dir = 0; streak = 0; persistent_dir = 0
     for b in bars or []:
         ce_d = _bar_delta(b, "ce"); pe_d = _bar_delta(b, "pe")
         denom = abs(ce_d) + abs(pe_d)
         bias = ((ce_d - pe_d) / denom) if denom > 0 else 0.0
-        ema = bias if ema is None else (bias / 3.0 + ema * 2.0 / 3.0)
-        call_share = ((max(ce_d,0.0) + max(-pe_d,0.0)) / denom * 100.0) if denom > 0 else 50.0
-        put_share = 100.0 - call_share
+        ema = 0.1 * bias + 0.9 * ema
+        raw_call_share = ((max(ce_d,0.0) + max(-pe_d,0.0)) / denom * 100.0) if denom > 0 else 50.0
+        share_ema = 0.1 * raw_call_share + 0.9 * share_ema
+        call_share = round(max(0.0, min(100.0, share_ema)), 1)
+        put_share = round(100.0 - call_share, 1)  # sum exactly 100
+        bar_dir = 1 if ema >= 0.30 else (-1 if ema <= -0.30 else 0)
+        if bar_dir:
+            persistent_dir = bar_dir  # neutral minutes keep last dir
         vol = max(float(b.get("cv",0) or 0),0.0) + max(float(b.get("pv",0) or 0),0.0)
         prev = vols[-20:]
         multiple = (vol / (sum(prev)/len(prev))) if len(prev) >= 3 and sum(prev) > 0 else 1.0
-        diamond = bool(multiple >= 2.5 and abs(bias) >= 0.50)
-        diamond_dir = (1 if bias > 0 else -1) if diamond else 0
-        # 100%-of-straddle streak (OptionStar "2-bar streak" label)
-        cur_streak_dir = 1 if call_share >= 90.0 else (-1 if put_share >= 90.0 else 0)
-        if cur_streak_dir and cur_streak_dir == streak_dir:
+        diamond = bool(multiple >= 2.5 and abs(bias) >= 0.50
+                       and abs(ema) >= 0.30 and (bias > 0) == (ema > 0))
+        diamond_dir = (1 if ema > 0 else -1) if diamond else 0
+        # Streak with persistence/hysteresis: enter at share >=90,
+        # keep counting while same bar_dir persists (share >=70),
+        # reset only on opposite bar_dir or share collapsing <60.
+        # One neutral/noisy minute no longer kills the streak.
+        if streak_dir == 1 and bar_dir == 1 and call_share >= 70.0:
             streak += 1
-        elif cur_streak_dir:
-            streak_dir = cur_streak_dir; streak = 1
-        else:
+        elif streak_dir == -1 and bar_dir == -1 and put_share >= 70.0:
+            streak += 1
+        elif bar_dir == 1 and raw_call_share >= 90.0:
+            streak_dir = 1; streak = 1
+        elif bar_dir == -1 and (100.0 - raw_call_share) >= 90.0:
+            streak_dir = -1; streak = 1
+        elif bar_dir and streak_dir and bar_dir != streak_dir:
+            streak_dir = 0; streak = 0
+        elif streak_dir == 1 and call_share < 60.0:
+            streak_dir = 0; streak = 0
+        elif streak_dir == -1 and put_share < 60.0:
             streak_dir = 0; streak = 0
         series.append({
             "t": str(b.get("t","") or ""),
             "bias": round(bias,3), "bias_ema": round(ema,3),
             "bias_pct": int(round(ema*100.0)),
-            "call_share": round(call_share,1), "put_share": round(put_share,1),
+            "call_share": call_share, "put_share": put_share,
+            "call_share_raw": round(raw_call_share,1),
+            "bar_dir": bar_dir, "bar_value": round(ema,3) if bar_dir else 0.0,
+            "persistent_dir": persistent_dir,
             "volume": int(round(vol)), "volume_multiple": round(multiple,2),
             "ce_delta": int(round(ce_d)), "pe_delta": int(round(pe_d)),
             "diamond": diamond, "diamond_dir": diamond_dir,
@@ -999,8 +1031,9 @@ def compute_smi(bars, legs=None, power=None):
              "diamond": False, "diamond_dir": 0, "recent_diamond_dir": 0,
              "diamond_age": None, "diamond_time": "", "diamond_multiple": 0.0,
              "strong_dir": 0, "label": "WAIT", "hold_dir": 0,
+             "bar_dir": 0, "persistent_dir": 0,
              "streak_dir": 0, "streak": 0, "series": list(),
-             "method": "candle delta bias EMA, straddle share, vol vs 20-bar avg (approx)"}
+             "method": "candle delta bias EMA alpha0.1, smoothed share Call+Put=100, bar |EMA|>=30%, vol vs 20-bar avg (approx)"}
     if not bars:
         return empty
     series = compute_smi_series(bars)
@@ -1030,6 +1063,7 @@ def compute_smi(bars, legs=None, power=None):
         "diamond_time": dpoint["t"] if dpoint else "",
         "diamond_multiple": dpoint["volume_multiple"] if dpoint else 0.0,
         "strong_dir": strong, "hold_dir": strong,
+        "bar_dir": last["bar_dir"], "persistent_dir": last["persistent_dir"],
         "label": "STRONG CE BUY" if strong == 1 else ("STRONG PE BUY" if strong == -1 else "WAIT"),
         "streak_dir": last["streak_dir"], "streak": last["streak"],
         "series": series,
@@ -2796,9 +2830,16 @@ function drawSmi(d){
   const bw = Math.max(3, Math.min(12, pxPerBar * 0.7));
   d.chart.forEach((pt, i) => {
     const p = byT[pt.t]; if(!p) return;
-    const x = toX(i), y = toY(p.bias);
-    ctx.fillStyle = (p.bias || 0) >= 0 ? '#10b981' : '#ef4444';
-    ctx.fillRect(x - bw/2, Math.min(y, zeroY), bw, Math.max(2, Math.abs(zeroY - y)));
+    const x = toX(i), y = toY(p.bias_ema);
+    // Bars from smoothed EMA only, and only beyond +/-30%:
+    // neutral minutes are a tiny grey tick, never a flipping bar.
+    if(!p.bar_dir){
+      ctx.fillStyle = '#64748b';
+      ctx.fillRect(x - bw/2, zeroY - 1, bw, 2);
+    } else {
+      ctx.fillStyle = p.bar_dir > 0 ? '#10b981' : '#ef4444';
+      ctx.fillRect(x - bw/2, Math.min(y, zeroY), bw, Math.max(2, Math.abs(zeroY - y)));
+    }
     if(p.diamond){
       const dy = y, r = 6;
       ctx.beginPath();
@@ -2848,7 +2889,7 @@ function handleHover(clientX, clientY){
   let html = '<b>Time: ' + pt.t + ' IST</b><br><span style="color:#10b981">CE: Rs ' + pt.ce + '</span> | <span style="color:#ef4444">PE: Rs ' + pt.pe + '</span>';
   html += '<br><span style="color:#38bdf8">CE TS: ' + pt.ce_ts + '</span> | <span style="color:#f43f5e">PE TS: ' + pt.pe_ts + '</span>';
   const _smiPt = (((latestData.phase1 || {}).smi || {}).series || new Array()).find(p => p.t === pt.t);
-  if(_smiPt) html += '<br><span style="color:#f59e0b">SMI ' + (_smiPt.bias_pct >= 0 ? '+' : '') + _smiPt.bias_pct + '% | Call ' + _smiPt.call_share + '% / Put ' + _smiPt.put_share + '% | Vol ' + (_smiPt.volume_multiple || 0).toFixed(1) + 'x' + (_smiPt.diamond ? ' &#9670;' : '') + '</span>';
+  if(_smiPt){ const _cs = Math.round(_smiPt.call_share ?? 50); html += '<br><span style="color:#f59e0b">SMI EMA ' + (_smiPt.bias_pct >= 0 ? '+' : '') + _smiPt.bias_pct + '% | Call ' + _cs + '% / Put ' + (100 - _cs) + '% | Vol ' + (_smiPt.volume_multiple || 0).toFixed(1) + 'x' + (_smiPt.diamond ? ' &#9670;' : '') + '</span>'; }
   if(mk){
     const rPts = (mk.sl - mk.entry).toFixed(1);
     html += '<br><span style="color:#a855f7"><b>' + mk.lbl + '</b> (' + mk.t + ')</span><br>Entry: <b>Rs ' + mk.entry + '</b> | SL: <b style="color:#f59e0b">Rs ' + mk.sl + ' (' + rPts + 'p)</b>';
@@ -3030,16 +3071,17 @@ HTML += """
     csEl.style.animation=csLbl==='WAIT'?'none':'cvdBlinkRed 1s step-start infinite';
     const smi = ph.smi || {};
     const smiEl = document.getElementById('smiStrong');
-    const smiShare = smi.strong_dir === 1 ? ('Call ' + Math.round(smi.call_share || 0) + '%') : ('Put ' + Math.round(smi.put_share || 0) + '%');
+    const smiCall = Math.round(smi.call_share ?? 50), smiPut = 100 - smiCall;
+    const smiShare = smi.strong_dir === 1 ? ('Call ' + smiCall + '%') : ('Put ' + smiPut + '%');
     if(smi.strong_dir === 1 || smi.strong_dir === -1){
       smiEl.className = smi.strong_dir === 1 ? 'strong-ce' : 'strong-pe';
       smiEl.innerText = '\u25C6 ' + smi.label + ' \u00B7 ' + smiShare + ' of straddle \u00B7 ' + (smi.diamond_multiple || smi.volume_multiple || 0).toFixed(1) + 'x \u25C6 HOLD';
     } else {
       smiEl.className = '';
       smiEl.style.color = (smi.bias_pct || 0) > 0 ? '#10b981' : ((smi.bias_pct || 0) < 0 ? '#ef4444' : '#94a3b8');
-      smiEl.innerText = 'SMI: ' + ((smi.bias_pct || 0) >= 0 ? 'Call bias +' : 'Put bias ') + (smi.bias_pct || 0) + '% \u00B7 Call ' + Math.round(smi.call_share || 50) + '% / Put ' + Math.round(smi.put_share || 50) + '%';
+      smiEl.innerText = 'SMI: ' + ((smi.bias_pct || 0) >= 0 ? 'Call bias +' : 'Put bias ') + (smi.bias_pct || 0) + '% \u00B7 Call ' + smiCall + '% / Put ' + smiPut + '%';
     }
-    document.getElementById('smiLbl').innerText = 'Bias ' + ((smi.bias_pct || 0) >= 0 ? '+' : '') + (smi.bias_pct || 0) + '% | Call ' + Math.round(smi.call_share || 50) + '% / Put ' + Math.round(smi.put_share || 50) + '%' + (smi.diamond ? ' | \u25C6 ' + (smi.volume_multiple || 0).toFixed(1) + 'x' : '');
+    document.getElementById('smiLbl').innerText = 'Bias ' + ((smi.bias_pct || 0) >= 0 ? '+' : '') + (smi.bias_pct || 0) + '% | Call ' + smiCall + '% / Put ' + smiPut + '%' + (smi.diamond ? ' | \u25C6 ' + (smi.volume_multiple || 0).toFixed(1) + 'x' : '');
     const ca = ph.cvd_alert || {};
     const caEl = document.getElementById('cvdAlert');
     if(ca.active && ca.id && ca.id !== cvdDismissedId){
