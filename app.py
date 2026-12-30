@@ -69,7 +69,7 @@ state = {
     },
     "sig": {
         "status": "🛑 STOPPED · CLICK START TO BEGIN", "bg": "#991b1b", "dir": 0, "trades": 0,
-        "entry": 0.0, "sl": 0.0, "sl_pts": 0.0, "peak": 0.0, "side": "", "time": "--:--", "trail_sl": 0.0, "profit_trail_active": False, "locked_pts": 0.0, "locked_rs": 0.0, "peak_profit_pts": 0.0, "swing_low": 0.0, "swing_sl": 0.0, "step_trail_sl": 0.0, "sl_source": "",
+        "entry": 0.0, "sl": 0.0, "sl_pts": 0.0, "peak": 0.0, "side": "", "time": "--:--", "trail_sl": 0.0, "profit_trail_active": False, "locked_pts": 0.0, "locked_rs": 0.0, "peak_profit_pts": 0.0, "swing_low": 0.0, "swing_sl": 0.0, "step_trail_sl": 0.0, "sl_source": "", "exit_reason": "", "last_exit_reason": "",
         "ce_mid": 0.0, "pe_mid": 0.0, "ce_vwap": 0.0, "pe_vwap": 0.0,
         "ce_ts": 0.0, "pe_ts": 0.0, "pills": list(), "markers": list()
     },
@@ -1236,7 +1236,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
     last_act = -100
     is_strong = False
     entry_px = peak_px = sl_px = init_sl_px = 0.0
-    entry_idx = -1; swing_low_px = 0.0; swing_sl_px = 0.0; step_trail_px = 0.0; sl_source = "initial"
+    entry_idx = -1; swing_low_px = 0.0; swing_sl_px = 0.0; step_trail_px = 0.0; sl_source = "initial"; last_exit_reason = ""
     entry_t = "--:--"
     side = ""
     pills = list()
@@ -1384,20 +1384,30 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
                     sl_px = round(max(sl_px, round(entry_px + ce_orb_rng * 0.25, 2)), 2)
 
             trail_px = profit_trail_sl(entry_px, peak_px); step_trail_px = trail_px
-            swing_low_px, swing_sl_px = swing_trail_sl(ce_l_h, entry_idx, entry_px, peak_px, trail_px)
-            sl_px = round(max(sl_px, trail_px, swing_sl_px), 2)
-            sl_source = "swing" if swing_sl_px > 0 and swing_sl_px >= sl_px else ("step" if trail_px > 0 and trail_px >= sl_px else "initial")
-            # Swing SL needs a CLOSE below it (wick does not exit);
-            # initial/step SL keeps the low-touch rule.
-            sl_hit = ((cc <= sl_px) if sl_source == "swing" else (cl <= sl_px)) and (bars_held >= 2)
-            vw_brk = (not scalp_mode) and (bars_held >= 3) and ((cc < ce_vw and ce_ts <= 0) or ts_zero_pe)
+            # Swing SL is DISPLAY ONLY until live-validated (30 Dec replay
+            # bug: swing low 197.20 -> SL 191.28 exited PUT 109.30 at
+            # 11:43, peak 212.50, while step trail was 170.59 and price
+            # later ran to 366). Never let swing raise the exit SL.
+            swing_low_px, swing_sl_px = swing_trail_sl(ce_l_h, entry_idx, entry_px, peak_px, 0.0)  # display only
+            if trail_px > 0:
+                # Profit trail active: step trail alone governs exit
+                # (overrides ORB locks, swing, VWAP/TS break).
+                sl_px = round(max(init_sl_px, trail_px), 2); sl_source = "step"
+            else:
+                sl_source = "initial"
+            # Step-trail exit needs CLOSE at/below step SL (not wick);
+            # pre-trail initial SL keeps low-touch rule.
+            sl_hit = ((cc <= sl_px) if trail_px > 0 else (cl <= sl_px)) and (bars_held >= 2)
+            vw_brk = (trail_px <= 0) and (not scalp_mode) and (bars_held >= 3) and ((cc < ce_vw and ce_ts <= 0) or ts_zero_pe)
             if eod_exit or sl_hit or vw_brk:
                 ex_px = sl_px if sl_hit else cc
                 hit_lvl = "200%" if peak_px >= t200 else ("150%" if peak_px >= t150 else ("100%" if peak_px >= t100 else ("50%" if peak_px >= t50 else "SL")))
-                ex_tag = "⏰ 3:15 EXIT" if eod_exit else (("🔒 SWING SL" if ex_px > entry_px else "🛑 SWING SL") if sl_hit and sl_source == "swing" else ("🔒 PROFIT TRAIL" if sl_hit and sl_source == "step" else (f"🔒 ORB {hit_lvl} TRAIL" if sl_hit and ex_px > entry_px else ("🛑 SWING SL" if sl_hit else "✖ VWAP/TS EXIT"))))
+                exit_reason = "eod_1515" if eod_exit else ("step_trail_close_below" if sl_hit and sl_source == "step" else ("initial_sl_low_touch" if sl_hit else "vwap_ts_break"))
+                last_exit_reason = exit_reason
+                ex_tag = "⏰ 3:15 EXIT" if eod_exit else ("🔒 PROFIT TRAIL" if sl_hit and sl_source == "step" else (f"🔒 ORB {hit_lvl} TRAIL" if sl_hit and ex_px > entry_px else ("🛑 SL" if sl_hit else "✖ VWAP/TS EXIT")))
                 pts = round(ex_px - entry_px, 2)
                 if mins >= st_mins:
-                    closed_trades.append({"in_t": entry_t, "out_t": ts, "side": "CALL", "sl_px": init_sl_px, "sl_p": round(init_sl_px - entry_px, 1), "in_px": entry_px, "out_px": ex_px, "pts": pts, "rs": round(pts * lot_qty, 0), "tag": ex_tag, "peak": round(peak_px,2), "trail_sl": round(sl_px,2), "locked_pts": round(sl_px-entry_px,2), "locked_rs": round((sl_px-entry_px)*lot_qty,0), "swing_low": swing_low_px, "swing_sl": swing_sl_px, "step_trail_sl": step_trail_px, "sl_source": sl_source})
+                    closed_trades.append({"in_t": entry_t, "out_t": ts, "side": "CALL", "sl_px": init_sl_px, "sl_p": round(init_sl_px - entry_px, 1), "in_px": entry_px, "out_px": ex_px, "pts": pts, "rs": round(pts * lot_qty, 0), "tag": ex_tag, "peak": round(peak_px,2), "trail_sl": round(sl_px,2), "locked_pts": round(sl_px-entry_px,2), "locked_rs": round((sl_px-entry_px)*lot_qty,0), "swing_low": swing_low_px, "swing_sl": swing_sl_px, "step_trail_sl": step_trail_px, "sl_source": sl_source, "exit_reason": exit_reason})
                     pills.append({"t": ts, "txt": f"{ex_tag} @ ₹{ex_px:.2f} ({pts:+.1f})", "clr": "#16a34a" if pts >= 0 else "#dc2626"})
                 markers.append({"idx": i, "px": ex_px, "lbl": f"✖ {pts:+.0f}", "clr": "#eab308", "above": True, "entry": entry_px, "sl": sl_px, "t": ts})
                 active_dir = 0; is_strong = False; last_act = i
@@ -1422,20 +1432,30 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
                     sl_px = round(max(sl_px, round(entry_px + pe_orb_rng * 0.25, 2)), 2)
 
             trail_px = profit_trail_sl(entry_px, peak_px); step_trail_px = trail_px
-            swing_low_px, swing_sl_px = swing_trail_sl(pe_l_h, entry_idx, entry_px, peak_px, trail_px)
-            sl_px = round(max(sl_px, trail_px, swing_sl_px), 2)
-            sl_source = "swing" if swing_sl_px > 0 and swing_sl_px >= sl_px else ("step" if trail_px > 0 and trail_px >= sl_px else "initial")
-            # Swing SL needs a CLOSE below it (wick does not exit);
-            # initial/step SL keeps the low-touch rule.
-            sl_hit = ((pc <= sl_px) if sl_source == "swing" else (pl <= sl_px)) and (bars_held >= 2)
-            vw_brk = (not scalp_mode) and (bars_held >= 3) and ((pc < pe_vw and pe_ts <= 0) or ts_zero_ce)
+            # Swing SL is DISPLAY ONLY until live-validated (30 Dec replay
+            # bug: swing low 197.20 -> SL 191.28 exited PUT 109.30 at
+            # 11:43, peak 212.50, while step trail was 170.59 and price
+            # later ran to 366). Never let swing raise the exit SL.
+            swing_low_px, swing_sl_px = swing_trail_sl(pe_l_h, entry_idx, entry_px, peak_px, 0.0)  # display only
+            if trail_px > 0:
+                # Profit trail active: step trail alone governs exit
+                # (overrides ORB locks, swing, VWAP/TS break).
+                sl_px = round(max(init_sl_px, trail_px), 2); sl_source = "step"
+            else:
+                sl_source = "initial"
+            # Step-trail exit needs CLOSE at/below step SL (not wick);
+            # pre-trail initial SL keeps low-touch rule.
+            sl_hit = ((pc <= sl_px) if trail_px > 0 else (pl <= sl_px)) and (bars_held >= 2)
+            vw_brk = (trail_px <= 0) and (not scalp_mode) and (bars_held >= 3) and ((pc < pe_vw and pe_ts <= 0) or ts_zero_ce)
             if eod_exit or sl_hit or vw_brk:
                 ex_px = sl_px if sl_hit else pc
                 hit_lvl = "200%" if peak_px >= t200 else ("150%" if peak_px >= t150 else ("100%" if peak_px >= t100 else ("50%" if peak_px >= t50 else "SL")))
-                ex_tag = "⏰ 3:15 EXIT" if eod_exit else (("🔒 SWING SL" if ex_px > entry_px else "🛑 SWING SL") if sl_hit and sl_source == "swing" else ("🔒 PROFIT TRAIL" if sl_hit and sl_source == "step" else (f"🔒 ORB {hit_lvl} TRAIL" if sl_hit and ex_px > entry_px else ("🛑 SWING SL" if sl_hit else "✖ VWAP/TS EXIT"))))
+                exit_reason = "eod_1515" if eod_exit else ("step_trail_close_below" if sl_hit and sl_source == "step" else ("initial_sl_low_touch" if sl_hit else "vwap_ts_break"))
+                last_exit_reason = exit_reason
+                ex_tag = "⏰ 3:15 EXIT" if eod_exit else ("🔒 PROFIT TRAIL" if sl_hit and sl_source == "step" else (f"🔒 ORB {hit_lvl} TRAIL" if sl_hit and ex_px > entry_px else ("🛑 SL" if sl_hit else "✖ VWAP/TS EXIT")))
                 pts = round(ex_px - entry_px, 2)
                 if mins >= st_mins:
-                    closed_trades.append({"in_t": entry_t, "out_t": ts, "side": "PUT", "sl_px": init_sl_px, "sl_p": round(init_sl_px - entry_px, 1), "in_px": entry_px, "out_px": ex_px, "pts": pts, "rs": round(pts * lot_qty, 0), "tag": ex_tag, "peak": round(peak_px,2), "trail_sl": round(sl_px,2), "locked_pts": round(sl_px-entry_px,2), "locked_rs": round((sl_px-entry_px)*lot_qty,0), "swing_low": swing_low_px, "swing_sl": swing_sl_px, "step_trail_sl": step_trail_px, "sl_source": sl_source})
+                    closed_trades.append({"in_t": entry_t, "out_t": ts, "side": "PUT", "sl_px": init_sl_px, "sl_p": round(init_sl_px - entry_px, 1), "in_px": entry_px, "out_px": ex_px, "pts": pts, "rs": round(pts * lot_qty, 0), "tag": ex_tag, "peak": round(peak_px,2), "trail_sl": round(sl_px,2), "locked_pts": round(sl_px-entry_px,2), "locked_rs": round((sl_px-entry_px)*lot_qty,0), "swing_low": swing_low_px, "swing_sl": swing_sl_px, "step_trail_sl": step_trail_px, "sl_source": sl_source, "exit_reason": exit_reason})
                     pills.append({"t": ts, "txt": f"{ex_tag} @ ₹{ex_px:.2f} ({pts:+.1f})", "clr": "#16a34a" if pts >= 0 else "#dc2626"})
                 markers.append({"idx": i, "px": ex_px, "lbl": f"✖ {pts:+.0f}", "clr": "#eab308", "above": True, "entry": entry_px, "sl": sl_px, "t": ts})
                 active_dir = 0; is_strong = False; last_act = i
@@ -1447,10 +1467,10 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
     orb_tgts = [round(entry_px + active_rng * m, 2) for m in (0.50, 1.00, 1.50, 2.00)] if active_dir != 0 else list()
     trail_sl = profit_trail_sl(entry_px, peak_px) if active_dir != 0 else 0.0
     if active_dir != 0:
-        swing_low_px, swing_sl_px = swing_trail_sl(ce_l_h if active_dir == 1 else pe_l_h, entry_idx, entry_px, peak_px, trail_sl)
+        swing_low_px, swing_sl_px = swing_trail_sl(ce_l_h if active_dir == 1 else pe_l_h, entry_idx, entry_px, peak_px, 0.0)  # display only
         step_trail_px = trail_sl
-        sl_px = round(max(sl_px, trail_sl, swing_sl_px), 2)
-        sl_source = "swing" if swing_sl_px > 0 and swing_sl_px >= sl_px else ("step" if trail_sl > 0 and trail_sl >= sl_px else "initial")
+        sl_px = round(max(init_sl_px, trail_sl), 2) if trail_sl > 0 else sl_px
+        sl_source = "step" if trail_sl > 0 else "initial"
     else:
         swing_low_px = swing_sl_px = step_trail_px = 0.0; sl_source = ""
     locked_pts = round(sl_px - entry_px, 2) if active_dir != 0 else 0.0
@@ -1475,9 +1495,9 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
     net_pts = round(realized_pts + open_pts, 2)
     hist_rows = list(reversed(closed_trades))
     if active_dir == 1:
-        hist_rows.insert(0, {"in_t": entry_t, "out_t": "OPEN", "side": "CALL", "sl_px": sl_px, "sl_p": sl_diff_pts, "in_px": entry_px, "out_px": round(last_b["cc"], 2), "pts": open_pts, "rs": round(open_pts * lot_qty, 0), "tag": "🟢 RUNNING", "peak": round(peak_px,2), "trail_sl": round(sl_px,2), "locked_pts": locked_pts, "locked_rs": round(locked_pts*lot_qty,0), "trail_next_step_sl": next_trail_sl, "trail_next_peak": next_peak, "swing_low": swing_low_px, "swing_sl": swing_sl_px, "step_trail_sl": step_trail_px, "sl_source": sl_source})
+        hist_rows.insert(0, {"in_t": entry_t, "out_t": "OPEN", "side": "CALL", "sl_px": sl_px, "sl_p": sl_diff_pts, "in_px": entry_px, "out_px": round(last_b["cc"], 2), "pts": open_pts, "rs": round(open_pts * lot_qty, 0), "tag": "🟢 RUNNING", "peak": round(peak_px,2), "trail_sl": round(sl_px,2), "locked_pts": locked_pts, "locked_rs": round(locked_pts*lot_qty,0), "trail_next_step_sl": next_trail_sl, "trail_next_peak": next_peak, "swing_low": swing_low_px, "swing_sl": swing_sl_px, "step_trail_sl": step_trail_px, "sl_source": sl_source, "exit_reason": ""})
     elif active_dir == -1:
-        hist_rows.insert(0, {"in_t": entry_t, "out_t": "OPEN", "side": "PUT", "sl_px": sl_px, "sl_p": sl_diff_pts, "in_px": entry_px, "out_px": round(last_b["pc"], 2), "pts": open_pts, "rs": round(open_pts * lot_qty, 0), "tag": "🟢 RUNNING", "peak": round(peak_px,2), "trail_sl": round(sl_px,2), "locked_pts": locked_pts, "locked_rs": round(locked_pts*lot_qty,0), "trail_next_step_sl": next_trail_sl, "trail_next_peak": next_peak, "swing_low": swing_low_px, "swing_sl": swing_sl_px, "step_trail_sl": step_trail_px, "sl_source": sl_source})
+        hist_rows.insert(0, {"in_t": entry_t, "out_t": "OPEN", "side": "PUT", "sl_px": sl_px, "sl_p": sl_diff_pts, "in_px": entry_px, "out_px": round(last_b["pc"], 2), "pts": open_pts, "rs": round(open_pts * lot_qty, 0), "tag": "🟢 RUNNING", "peak": round(peak_px,2), "trail_sl": round(sl_px,2), "locked_pts": locked_pts, "locked_rs": round(locked_pts*lot_qty,0), "trail_next_step_sl": next_trail_sl, "trail_next_peak": next_peak, "swing_low": swing_low_px, "swing_sl": swing_sl_px, "step_trail_sl": step_trail_px, "sl_source": sl_source, "exit_reason": ""})
 
     pnl_obj = {
         "net_pts": net_pts,
@@ -1495,10 +1515,10 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         "peak": round(peak_px, 2), "side": side, "time": entry_t,
         "trail_sl": round(sl_px, 2) if active_dir != 0 else 0.0,
         "swing_low": swing_low_px, "swing_sl": swing_sl_px,
-        "step_trail_sl": step_trail_px, "sl_source": sl_source,
+        "step_trail_sl": step_trail_px, "sl_source": sl_source, "exit_reason": last_exit_reason, "last_exit_reason": last_exit_reason, "swing_display_only": True,
         "profit_trail_active": bool(trail_sl > 0),
         "locked_pts": locked_pts, "locked_rs": round(locked_pts * lot_qty, 0),
-        "trail_next_step_sl": next_trail_sl, "trail_next_peak": next_peak, "trail_rule": "SL = max(initial SL, 10% step trail floor, swing SL); swing active only after peak >= entry x1.30, swing low >= entry x1.10, swing SL above step floor, buffer max(5pts,3%), exit needs close below swing SL (not wick)",
+        "trail_next_step_sl": next_trail_sl, "trail_next_peak": next_peak, "trail_rule": "Profit trail active: exit only on CLOSE at/below 10% step trail SL or 15:15 EOD; swing SL display only until live-validated; VWAP/TS exit disabled once trail active",
         "peak_profit_pts": peak_profit_pts,
         "ce_mid": ce_mid, "pe_mid": pe_mid, "orb_tgts": orb_tgts,
         "ce_vwap": round(ce_vw, 2), "pe_vwap": round(pe_vw, 2),
