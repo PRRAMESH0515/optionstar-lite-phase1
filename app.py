@@ -1177,22 +1177,30 @@ def profit_trail_next(entry_px, peak_px):
     next_trail = round(trail * 1.10, 2)
     return next_trail, round(next_trail / 0.82, 2)
 
-def swing_trail_sl(lows, entry_idx=0):
-    """Swing-low trail (Ramesh 30 Dec): confirmed swing low =
-    5-bar fractal low (2 bars each side) on 1m premium candles,
-    centre after entry. Only higher swing lows ratchet the SL up,
-    never down. Swing SL = swing low - buffer, buffer =
-    max(2 pts, 1% of swing low). Returns (swing_low, swing_sl),
-    (0.0, 0.0) if none confirmed yet. The confirming bar's low is
-    above the swing low, so a new swing SL cannot insta-hit."""
+def swing_trail_sl(lows, entry_idx=0, entry_px=0.0, peak_px=0.0, step_trail_px=0.0):
+    """Swing-low trail (Ramesh 30 Dec, urgent fix 14:16):
+    confirmed swing low = 5-bar fractal low (2 bars each side) on
+    1m premium candles, centre after entry. Guards against the
+    premature replay exit (~195 on entry 109.30 / peak 366.60):
+    swing SL is active ONLY after peak >= entry x 1.30 (same
+    activation as the 10% step trail), the swing low must be at
+    least 10% above entry, and the swing SL must be ABOVE the
+    step-trail floor (otherwise the step floor alone governs, so
+    an old fractal low from mid-rise can never undercut it).
+    Buffer widened to max(5 pts, 3% of swing low). Only higher
+    swing lows ratchet up, never down. Exit on a swing SL
+    requires a CLOSE below it, not a wick (see evaluate loop).
+    Returns (swing_low, swing_sl), (0.0, 0.0) if inactive/none."""
+    if entry_px <= 0 or peak_px < entry_px * 1.30:
+        return 0.0, 0.0
     swing_low = 0.0; swing_sl = 0.0
     for c in range(max(2, entry_idx + 1), len(lows) - 2):
         lo = lows[c]
-        if lo <= 0:
+        if lo <= 0 or lo < entry_px * 1.10:
             continue
         if lo < lows[c-2] and lo < lows[c-1] and lo < lows[c+1] and lo < lows[c+2]:
-            cand = round(lo - max(2.0, lo * 0.01), 2)
-            if cand > swing_sl:      # higher swing low only; never down
+            cand = round(lo - max(5.0, lo * 0.03), 2)
+            if cand > step_trail_px and cand > swing_sl:
                 swing_sl = cand; swing_low = round(lo, 2)
     return swing_low, swing_sl
 
@@ -1376,12 +1384,12 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
                     sl_px = round(max(sl_px, round(entry_px + ce_orb_rng * 0.25, 2)), 2)
 
             trail_px = profit_trail_sl(entry_px, peak_px); step_trail_px = trail_px
-            swing_low_px, swing_sl_px = swing_trail_sl(ce_l_h, entry_idx)
-            _new_sl = round(max(sl_px, trail_px, swing_sl_px), 2)
-            if _new_sl > sl_px:
-                sl_source = "swing" if swing_sl_px >= trail_px and swing_sl_px >= sl_px else "step"
-            sl_px = _new_sl
-            sl_hit = (cl <= sl_px) and (bars_held >= 2)
+            swing_low_px, swing_sl_px = swing_trail_sl(ce_l_h, entry_idx, entry_px, peak_px, trail_px)
+            sl_px = round(max(sl_px, trail_px, swing_sl_px), 2)
+            sl_source = "swing" if swing_sl_px > 0 and swing_sl_px >= sl_px else ("step" if trail_px > 0 and trail_px >= sl_px else "initial")
+            # Swing SL needs a CLOSE below it (wick does not exit);
+            # initial/step SL keeps the low-touch rule.
+            sl_hit = ((cc <= sl_px) if sl_source == "swing" else (cl <= sl_px)) and (bars_held >= 2)
             vw_brk = (not scalp_mode) and (bars_held >= 3) and ((cc < ce_vw and ce_ts <= 0) or ts_zero_pe)
             if eod_exit or sl_hit or vw_brk:
                 ex_px = sl_px if sl_hit else cc
@@ -1414,12 +1422,12 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
                     sl_px = round(max(sl_px, round(entry_px + pe_orb_rng * 0.25, 2)), 2)
 
             trail_px = profit_trail_sl(entry_px, peak_px); step_trail_px = trail_px
-            swing_low_px, swing_sl_px = swing_trail_sl(pe_l_h, entry_idx)
-            _new_sl = round(max(sl_px, trail_px, swing_sl_px), 2)
-            if _new_sl > sl_px:
-                sl_source = "swing" if swing_sl_px >= trail_px and swing_sl_px >= sl_px else "step"
-            sl_px = _new_sl
-            sl_hit = (pl <= sl_px) and (bars_held >= 2)
+            swing_low_px, swing_sl_px = swing_trail_sl(pe_l_h, entry_idx, entry_px, peak_px, trail_px)
+            sl_px = round(max(sl_px, trail_px, swing_sl_px), 2)
+            sl_source = "swing" if swing_sl_px > 0 and swing_sl_px >= sl_px else ("step" if trail_px > 0 and trail_px >= sl_px else "initial")
+            # Swing SL needs a CLOSE below it (wick does not exit);
+            # initial/step SL keeps the low-touch rule.
+            sl_hit = ((pc <= sl_px) if sl_source == "swing" else (pl <= sl_px)) and (bars_held >= 2)
             vw_brk = (not scalp_mode) and (bars_held >= 3) and ((pc < pe_vw and pe_ts <= 0) or ts_zero_ce)
             if eod_exit or sl_hit or vw_brk:
                 ex_px = sl_px if sl_hit else pc
@@ -1439,9 +1447,10 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
     orb_tgts = [round(entry_px + active_rng * m, 2) for m in (0.50, 1.00, 1.50, 2.00)] if active_dir != 0 else list()
     trail_sl = profit_trail_sl(entry_px, peak_px) if active_dir != 0 else 0.0
     if active_dir != 0:
-        swing_low_px, swing_sl_px = swing_trail_sl(ce_l_h if active_dir == 1 else pe_l_h, entry_idx)
+        swing_low_px, swing_sl_px = swing_trail_sl(ce_l_h if active_dir == 1 else pe_l_h, entry_idx, entry_px, peak_px, trail_sl)
         step_trail_px = trail_sl
         sl_px = round(max(sl_px, trail_sl, swing_sl_px), 2)
+        sl_source = "swing" if swing_sl_px > 0 and swing_sl_px >= sl_px else ("step" if trail_sl > 0 and trail_sl >= sl_px else "initial")
     else:
         swing_low_px = swing_sl_px = step_trail_px = 0.0; sl_source = ""
     locked_pts = round(sl_px - entry_px, 2) if active_dir != 0 else 0.0
@@ -1489,7 +1498,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         "step_trail_sl": step_trail_px, "sl_source": sl_source,
         "profit_trail_active": bool(trail_sl > 0),
         "locked_pts": locked_pts, "locked_rs": round(locked_pts * lot_qty, 0),
-        "trail_next_step_sl": next_trail_sl, "trail_next_peak": next_peak, "trail_rule": "SL = max(initial SL, 10% step trail floor, confirmed swing low - buffer); swing = 5-bar fractal low after entry, higher swing lows only, never down",
+        "trail_next_step_sl": next_trail_sl, "trail_next_peak": next_peak, "trail_rule": "SL = max(initial SL, 10% step trail floor, swing SL); swing active only after peak >= entry x1.30, swing low >= entry x1.10, swing SL above step floor, buffer max(5pts,3%), exit needs close below swing SL (not wick)",
         "peak_profit_pts": peak_profit_pts,
         "ce_mid": ce_mid, "pe_mid": pe_mid, "orb_tgts": orb_tgts,
         "ce_vwap": round(ce_vw, 2), "pe_vwap": round(pe_vw, 2),
