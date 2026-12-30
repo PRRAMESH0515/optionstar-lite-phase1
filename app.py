@@ -95,6 +95,9 @@ state = {
         "cvd": {"ce": 0, "pe": 0, "ce_change_5": 0, "pe_change_5": 0,
                 "ce_colour": "red", "pe_colour": "red",
                 "ce_trend": "FLAT", "pe_trend": "FLAT"},
+        "cvd_alert": {"active": False, "id": "", "leg": "", "direction": "",
+                      "message": "", "time": "", "value": 0, "prev_value": 0,
+                      "ce": None, "pe": None},
         # Phase 3 (additive): DEX volume profile + DOM approx.
         "dex": {"ce": list(), "pe": list(), "ce_poc": 0.0, "pe_poc": 0.0,
                 "ce_total_vol": 0, "pe_total_vol": 0, "net": 0},
@@ -163,66 +166,99 @@ def place_dhan_mkt(txn, sec_id, qty, exch_str, prod_mode, label):
 # be unit-tested with synthetic bars.
 # ============================================================================
 
-def _volume_profile_bins(bars, leg):
-    """Volume-by-price bins (0.5 pt) for one leg, footprint-style approx.
+def _bar_profile_bins(bar, leg):
+    """Hybrid volume-by-price contribution of ONE candle (0.5-pt bins).
 
-    Footprint/OptionStar POC uses actual traded price levels inside the
-    candle (30 Dec PUT footprint: heaviest level ~123-124, matching
-    OptionStar PUT POC 123, while close-only binning gave 108). We only
-    have 1-min OHLCV, so each candle's volume is distributed across its
-    low-high range in 0.5-pt bins, weighted toward an anchor price
-    (0.5*close + 0.5*typical price) with a triangular falloff across the
-    range: w(bin) = max(0.05, 1 - |bin-anchor| / max(range, 1.0)).
-    A flat/small-range candle puts (almost) all volume at its price.
-    This is an approximation of tick-level footprint, not exact.
-    Returns (bins dict, total_volume).
+    70% of volume at the close bin + 30% distributed triangularly across
+    the low-high range toward anchor 0.5*close + 0.5*typical price.
+    Why hybrid (30 Dec live): close-only gave CALL POC 209 (OptionStar
+    208.80) but PUT 108 (OptionStar 123, footprint heaviest level
+    ~123-124); full range distribution fixed PUT in synthetic but broke
+    CALL live (111.5 - later decline candles smeared volume into the
+    ~111 bin). Strong close weight restores CALL, range share still
+    lifts footprint levels like PUT 123. Approx of tick footprint.
+    Returns (bins dict, volume).
     """
     if leg == "ce":
         hk, lk, ck, vk = "ch", "cl", "cc", "cv"
     else:
         hk, lk, ck, vk = "ph", "pl", "pc", "pv"
-    bins = dict(); total = 0.0
+    close = float(bar.get(ck, 0.0) or 0.0)
+    if close <= 0:
+        return {}, 0.0
+    high = float(bar.get(hk, close) or close)
+    low = float(bar.get(lk, close) or close)
+    if high < low:
+        high, low = low, high
+    vol = max(float(bar.get(vk, 0) or 0), 0.0) or 1.0
+    bins = {}
+    close_bin = round(close * 2.0) / 2.0
+    bins[close_bin] = bins.get(close_bin, 0.0) + 0.70 * vol
+    typical = (high + low + close) / 3.0
+    anchor = 0.5 * close + 0.5 * typical
+    rng = max(high - low, 0.0)
+    lo_bin = round(low * 2.0) / 2.0
+    hi_bin = round(high * 2.0) / 2.0
+    if hi_bin <= lo_bin or rng < 0.5:
+        bin_px = round(anchor * 2.0) / 2.0
+        bins[bin_px] = bins.get(bin_px, 0.0) + 0.30 * vol
+    else:
+        weights = []
+        px = lo_bin
+        while px <= hi_bin + 1e-9:
+            w = max(0.05, 1.0 - abs(px - anchor) / max(rng, 1.0))
+            weights.append((round(px, 2), w))
+            px += 0.5
+        wsum = sum(w for _, w in weights) or 1.0
+        for px, w in weights:
+            bins[px] = bins.get(px, 0.0) + 0.30 * vol * w / wsum
+    return bins, vol
+
+
+def _volume_profile_bins(bars, leg):
+    """Session volume-by-price bins (hybrid, see _bar_profile_bins).
+    Returns (bins dict, total_volume)."""
+    bins = {}; total = 0.0
     for b in bars or []:
-        close = float(b.get(ck, 0.0) or 0.0)
-        if close <= 0:
-            continue
-        high = float(b.get(hk, close) or close)
-        low = float(b.get(lk, close) or close)
-        if high < low:
-            high, low = low, high
-        vol = max(float(b.get(vk, 0) or 0), 0.0)
-        if vol <= 0:
-            vol = 1.0
-        typical = (high + low + close) / 3.0
-        anchor = 0.5 * close + 0.5 * typical
-        rng = max(high - low, 0.0)
-        lo_bin = round(low * 2.0) / 2.0
-        hi_bin = round(high * 2.0) / 2.0
-        if hi_bin <= lo_bin or rng < 0.5:
-            bin_px = round(anchor * 2.0) / 2.0
-            bins[bin_px] = bins.get(bin_px, 0.0) + vol
-        else:
-            weights = []
-            px = lo_bin
-            while px <= hi_bin + 1e-9:
-                w = max(0.05, 1.0 - abs(px - anchor) / max(rng, 1.0))
-                weights.append((round(px, 2), w))
-                px += 0.5
-            wsum = sum(w for _, w in weights) or 1.0
-            for px, w in weights:
-                bins[px] = bins.get(px, 0.0) + vol * w / wsum
+        contrib, vol = _bar_profile_bins(b, leg)
+        for px, v in contrib.items():
+            bins[px] = bins.get(px, 0.0) + v
         total += vol
     return bins, total
 
 
-def _leg_vwap_poc(bars, leg):
-    """Session VWAP (typical price) and volume POC for one leg ('ce'/'pe').
+def _developing_poc(bars, leg, margin=1.15):
+    """Developing POC with hysteresis, replayed over session bars.
 
-    POC now uses price-level distribution across each candle's range
-    (see _volume_profile_bins) instead of close-only binning, to track
-    footprint/OptionStar POC (e.g. PUT ~123, not 108, on 30 Dec).
-    VWAP maths unchanged.
+    POC anchors early and only shifts when a challenger bin's cumulative
+    volume exceeds the current POC bin by `margin` (15%) - mirroring
+    OptionStar POC History 30 Dec: CALL 159.75 held till 10:18 then
+    flipped to 208.80 when that level's volume clearly overtook; later
+    heavy low-price volume did NOT drag POC back down to ~111.
+    Deterministic/stateless: replaying the selected strike's session
+    bars each refresh gives the same POC, and strike/day change resets
+    naturally (new bars). Returns (poc, bins, total_volume).
     """
+    bins = {}; total = 0.0; poc = 0.0
+    for b in bars or []:
+        contrib, vol = _bar_profile_bins(b, leg)
+        if not contrib:
+            continue
+        for px, v in contrib.items():
+            bins[px] = bins.get(px, 0.0) + v
+        total += vol
+        challenger = max(bins, key=bins.get)
+        if poc == 0.0 or challenger == poc:
+            poc = challenger
+        elif bins[challenger] > bins.get(poc, 0.0) * margin:
+            poc = challenger
+    return poc, bins, total
+
+
+def _leg_vwap_poc(bars, leg):
+    """Session VWAP (typical price) and developing volume POC for one
+    leg ('ce'/'pe'). POC = hybrid bins + 15% hysteresis
+    (_developing_poc); VWAP maths unchanged."""
     if leg == "ce":
         hk, lk, ck, vk = "ch", "cl", "cc", "cv"
     else:
@@ -235,8 +271,7 @@ def _leg_vwap_poc(bars, leg):
         sum_pv += typical * vol
         sum_v += vol
     vwap = (sum_pv / sum_v) if sum_v > 0 else 0.0
-    bins, _ = _volume_profile_bins(bars, leg)
-    poc = max(bins, key=bins.get) if bins else 0.0
+    poc, _, _ = _developing_poc(bars, leg)
     return vwap, poc
 
 
@@ -551,6 +586,57 @@ def compute_cvd(bars):
         out[leg + "_trend"] = "RISING" if change > 0 else ("FALLING" if change < 0 else "FLAT")
     return out
 
+def compute_cvd_alert(bars):
+    """Latest CE/PE CVD zero-cross, replayed deterministically from bars.
+
+    Cross above: previous CVD < 0 and current CVD >= 0.
+    Cross below: previous CVD > 0 and current CVD <= 0.
+    The session-start move away from exactly 0 is NOT a cross (avoids a
+    blinking alert every morning on the first candle). Returns the most
+    recent cross across both legs as the active alert, plus each leg's
+    own latest cross. The stable id (leg+direction+time+bar index) lets
+    the UI keep the banner visible until dismissed or the next cross,
+    without re-alerting on every poll.
+    """
+    empty = {"active": False, "id": "", "leg": "", "direction": "",
+             "message": "", "time": "", "value": 0, "prev_value": 0,
+             "ce": None, "pe": None}
+    if not bars:
+        return empty
+    names = {"ce": "CALL", "pe": "PUT"}
+    latest = {}
+    for leg in ("ce", "pe"):
+        series = _signed_delta_series(bars, leg)
+        for i in range(1, len(series)):
+            prev, cur = series[i - 1], series[i]
+            if prev < 0 <= cur:
+                direction = "above"
+            elif prev > 0 >= cur:
+                direction = "below"
+            else:
+                continue
+            t = str(bars[i].get("t", "") or "")
+            icon = "🟢" if direction == "above" else "🔴"
+            latest[leg] = {
+                "leg": leg, "direction": direction, "time": t,
+                "bar_index": i, "value": cur, "prev_value": prev,
+                "id": f"{leg}-{direction}-{t}-{i}",
+                "message": f"{icon} {names[leg]} CVD crossed {direction} ZERO"
+                           + (f" · {t}" if t else ""),
+            }
+    if not latest:
+        return empty
+    # Most recent cross wins; if both legs cross on the same bar, the
+    # later-processed (PE) is shown and both are kept in ce/pe fields.
+    active = max(latest.values(), key=lambda a: a["bar_index"])
+    out = dict(empty)
+    out.update({"active": True, "id": active["id"], "leg": active["leg"],
+                "direction": active["direction"], "message": active["message"],
+                "time": active["time"], "value": active["value"],
+                "prev_value": active["prev_value"],
+                "ce": latest.get("ce"), "pe": latest.get("pe")})
+    return out
+
 def compute_power(bars):
     """Live CE/PE Power = cumulative signed volume delta (approx).
 
@@ -760,13 +846,13 @@ def compute_dex(bars, top_n=8):
     if not bars:
         return out
     for leg in ("ce", "pe"):
-        bins, total = _volume_profile_bins(bars, leg)
+        dex_poc, bins, total = _developing_poc(bars, leg)
         top = sorted(bins.items(), key=lambda kv: kv[1], reverse=True)[:top_n]
         rows = [{"price": round(px, 2), "volume": int(round(vol)),
                  "pct": round(100.0 * vol / total, 1) if total > 0 else 0.0}
                 for px, vol in sorted(top, key=lambda kv: kv[0], reverse=True)]
         out[leg] = rows
-        out[leg + "_poc"] = round(max(bins, key=bins.get), 2) if bins else 0.0
+        out[leg + "_poc"] = round(dex_poc, 2)
         out[leg + "_total_vol"] = int(round(total))
     out["net"] = out["ce_total_vol"] - out["pe_total_vol"]
     return out
@@ -871,6 +957,7 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
             "ce_poc":legs["ce_poc"],"pe_poc":legs["pe_poc"],
             "ce_vwap":legs["ce_vwap"],"pe_vwap":legs["pe_vwap"],"legs":legs,
             "strike_table":strike_table,"power":power,"cvd":compute_cvd(bars),
+            "cvd_alert":compute_cvd_alert(bars),
             "dex":compute_dex(bars),"dom":compute_dom(bars)}
 
 def profit_trail_sl(entry_px, peak_px):
@@ -1593,6 +1680,12 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
   input:disabled { opacity:0.35; cursor:not-allowed; }
   button { cursor:pointer; background:#2563eb; border:none; color:#fff; }
   .mode-strip { padding:7px 12px; min-height:32px; font-size:12px; font-weight:800; display:flex; gap:12px; justify-content:space-between; align-items:center; }
+  #cvdAlert { display:none; position:sticky; top:0; z-index:900; padding:10px 12px; font-size:16px; font-weight:900; text-align:center; color:#fff; align-items:center; justify-content:center; gap:12px; }
+  #cvdAlert.above { background:#065f46; animation:cvdBlinkGreen 1s step-start infinite; }
+  #cvdAlert.below { background:#991b1b; animation:cvdBlinkRed 1s step-start infinite; }
+  @keyframes cvdBlinkGreen { 0%,100% { background:#065f46; } 50% { background:#10b981; } }
+  @keyframes cvdBlinkRed { 0%,100% { background:#991b1b; } 50% { background:#ef4444; } }
+  #cvdAlert button { height:26px; padding:0 10px; background:rgba(0,0,0,0.35); border:1px solid rgba(255,255,255,0.6); border-radius:6px; color:#fff; font-size:12px; font-weight:800; cursor:pointer; flex:0 0 auto; }
   #modeLabel { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } #upd { flex:0 0 auto; margin-left:auto; text-align:right; white-space:nowrap; }
   .banner { margin:8px 10px; padding:10px 14px; min-height:48px; border-radius:8px; font-size:15px; line-height:1.25; font-weight:800; color:#fff; display:flex; flex-wrap:nowrap; gap:14px; justify-content:space-between; align-items:center; }
   #banner > span:first-child { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -1630,6 +1723,7 @@ HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport"
 </div>
 """
 HTML += '<div id="tip"></div>'
+HTML += '<div id="cvdAlert"><span id="cvdAlertTxt"></span><button onclick="dismissCvdAlert()">✕ Dismiss</button></div>'
 HTML += '<div id="modeStrip" class="mode-strip" style="background:#1e3a8a;color:#dbeafe">'
 HTML += '<span id="modeLabel">PAPER TRADE MODE - SIMULATED P&L ONLY (NO REAL ORDERS)</span>'
 HTML += '<span id="upd" style="font-size:10px"></span></div>'
@@ -1712,6 +1806,12 @@ HTML += '<table><thead><tr><th>Time</th><th>Side</th><th>Swing SL (Rs / Pts)</th
 HTML += '<div class="box"><div id="pills"></div><div id="logs" style="font-size:11px;color:var(--sub);margin-top:6px;max-height:85px;overflow-y:auto"></div></div>'
 HTML += """<script>
 let lastStatus = "", autoOn = false, scalpOn = false, isStopped = true, latestData = null, hoverIdx = -1;
+let cvdAlertId = "", cvdDismissedId = localStorage.getItem('ot_cvd_dismissed') || "";
+function dismissCvdAlert(){
+  cvdDismissedId = cvdAlertId;
+  try{ localStorage.setItem('ot_cvd_dismissed', cvdDismissedId); }catch(e){}
+  document.getElementById('cvdAlert').style.display = 'none';
+}
 let chartMode = "line", showTs = true, pxPerBar = 10, autoFollow = true, pulsePhase = 0;
 
 function doAuth(){
@@ -2248,6 +2348,16 @@ HTML += """
     cvdPeEl.innerText=fmtPow(cvd.pe); cvdPeEl.style.color=(cvd.pe||0)>=0?'#10b981':'#ef4444';
     document.getElementById('cvdCeCh').innerText='(5m '+((cvd.ce_change_5||0)>=0?'+':'')+fmtPow(cvd.ce_change_5)+' '+(cvd.ce_trend||'FLAT')+')';
     document.getElementById('cvdPeCh').innerText='(5m '+((cvd.pe_change_5||0)>=0?'+':'')+fmtPow(cvd.pe_change_5)+' '+(cvd.pe_trend||'FLAT')+')';
+    const ca = ph.cvd_alert || {};
+    const caEl = document.getElementById('cvdAlert');
+    if(ca.active && ca.id && ca.id !== cvdDismissedId){
+      cvdAlertId = ca.id;
+      document.getElementById('cvdAlertTxt').innerText = ca.message || '';
+      caEl.className = ca.direction === 'above' ? 'above' : 'below';
+      caEl.style.display = 'flex';
+    } else {
+      caEl.style.display = 'none';
+    }
     document.getElementById('strikeBody').innerHTML = (ph.strike_table||new Array()).map(r=>'<tr'+(r.selected?' style="font-weight:800"':'')+'><td>'+r.strike+(r.selected?' *':'')+'</td><td><span style="color:'+((r.ce_ltp_colour||r.ce_colour)==='green'?'#10b981':'#ef4444')+'"><b>'+(r.ce_ltp||0).toFixed(2)+' '+(r.ce_arrow_vs_open||r.ce_arrow||'')+'</b></span> / <span style="color:'+(r.ce_colour==='green'?'#10b981':'#ef4444')+'">'+(r.ce_sellers_sl||0).toFixed(2)+' '+(r.ce_arrow||'')+'</span></td><td>'+dotHtml(r.ce_dots)+'</td><td><span style="color:'+((r.pe_ltp_colour||r.pe_colour)==='green'?'#10b981':'#ef4444')+'"><b>'+(r.pe_ltp||0).toFixed(2)+' '+(r.pe_arrow_vs_open||r.pe_arrow||'')+'</b></span> / <span style="color:'+(r.pe_colour==='green'?'#10b981':'#ef4444')+'">'+(r.pe_sellers_sl||0).toFixed(2)+' '+(r.pe_arrow||'')+'</span></td><td>'+dotHtml(r.pe_dots)+'</td><td>'+(r.meter||0).toFixed(2)+'</td></tr>').join('');
     const dirEl=document.getElementById('dirBig'); dirEl.innerText=ph.direction||'WAIT';
     dirEl.style.color=(ph.direction||'').startsWith('CALL')?'#10b981':((ph.direction||'').startsWith('PUT')?'#ef4444':'#94a3b8');
