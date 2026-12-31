@@ -66,7 +66,7 @@ state = {
     "ui_config": {"show_dex": False, "show_dom": False, "show_smi": False, "show_cpr": False},
     # Simple-rule % config (Ramesh 31 Dec): configurable in UI, defaults
     # target 10%, range-bound/2nd+ trade 5%, percent SL 8% (swing preferred).
-    "simple_config": {"target_pct": 10.0, "target_pct_small": 5.0, "sl_pct": 8.0, "max_trades_history": 0, "max_trades_live": 3, "entry_until": "15:15"},  # 0 history = unlimited till entry_until
+    "simple_config": {"target_pct": 10.0, "target_pct_small": 5.0, "sl_pct": 8.0, "trail_mode": "trend", "trail_step_pct": 5.0, "max_trades_history": 0, "max_trades_live": 3, "entry_until": "15:15"},  # 0 history = unlimited till entry_until
     # Manual POC override (Ramesh 31 Dec): OptionStar POC typed in UI.
     # 0 = auto (candle/tick) for that leg; >0 overrides entry + display.
     "manual_poc": {"ce": 0.0, "pe": 0.0},
@@ -1461,6 +1461,12 @@ def _fetch_prev_day_ohlc(api, idx, cfg):
 # Exit % only: Target % configurable (default 10%; range-bound or 2nd+
 # trade default 5%), SL % configurable (default 8%): entry x
 # (1 - sl_pct/100). No swing/gamma exit. EOD force-exit after entry_until.
+# TREND CAPTURE (31 Dec 13:56, Ramesh): trail_mode=trend (default) +
+# non-range trade -> target% is trail ACTIVATION, not exit; SL then
+# steps up trail_step_pct (default 5%) behind peak (peak +10% -> SL
+# +5%, +15% -> +10%, ...); exit on trail SL hit, held TS cross down
+# through 0, or held price cross back below other leg. Range-bound
+# trade = fixed small target exit. trail_mode=fixed = old behaviour.
 def _simple_cfg(cfg=None):
     """Sanitised simple-rule % config; defaults 10 / 5 / 8."""
     src = cfg if isinstance(cfg, dict) else state.get("simple_config", {})
@@ -1478,9 +1484,13 @@ def _simple_cfg(cfg=None):
         _h,_m=int(_eu[:2]),int(_eu[3:5]); assert 9<=_h<=15 and 0<=_m<=59 and (_h*60+_m)<=15*60+29
         _eu=f"{_h:02d}:{_m:02d}"
     except Exception: _eu="15:15"
+    _tm=str(src.get("trail_mode","trend") or "trend").strip().lower()
+    if _tm not in ("trend","fixed"): _tm="trend"
     return {"target_pct": _pct("target_pct", 10.0, 0.5, 50.0),
             "target_pct_small": _pct("target_pct_small", 5.0, 0.5, 50.0),
             "sl_pct": _pct("sl_pct", 8.0, 0.5, 30.0),
+            "trail_mode": _tm,
+            "trail_step_pct": _pct("trail_step_pct", 5.0, 1.0, 20.0),
             "max_trades_history": _int("max_trades_history",0,0,100),
             "max_trades_live": _int("max_trades_live",3,0,100),
             "entry_until": _eu}
@@ -1609,8 +1619,8 @@ def _simple_series(bars, manual_poc=None):
     out=[]; sum_ce_pv=sum_ce_v=sum_pe_pv=sum_pe_v=0.0; ce_sm=pe_sm=0.0
     ce_bins={}; pe_bins={}; ce_poc=pe_poc=0.0; gamma_ema=None
     ce_streak=pe_streak=0; ce_cross_age=999; pe_cross_age=999; crosses=[]; str_ema=None
-    ce_ef=ce_es=pe_ef=pe_es=None; ce_sm1=pe_sm1=None; ce_ts_prev=pe_ts_prev=None
-    ce_dot_armed=pe_dot_armed=True; ce_ts_dot=pe_ts_dot=False
+    ce_ts_prev=pe_ts_prev=None
+    ce_ts_dot=pe_ts_dot=False
     ce_touch_age=pe_touch_age=999  # bars since low tested POC zone (bounce)
     for i,b in enumerate(bars):
         cc,pc=float(b["cc"]),float(b["pc"]); co,po=float(b.get("co",cc) or cc),float(b.get("po",pc) or pc)
@@ -1633,56 +1643,38 @@ def _simple_series(bars, manual_poc=None):
         # POC-bounce touch: low came into POC zone (<=POC+4%)
         ce_touch_age=0 if (_ce_poc_eff and cl<=_ce_poc_eff*1.04) else ce_touch_age+1
         pe_touch_age=0 if (_pe_poc_eff and pl<=_pe_poc_eff*1.04) else pe_touch_age+1
-        # TS v2 (31 Dec 13:45, Ramesh: TS chart wrong, too many
-        # triggers). Diagnosis vs OptionStar screenshot: OptionStar
-        # TS is a SMOOTH, SLOW dominance oscillator - PE pinned ~+95
-        # / CE ~-100 while PE>>CE all morning, S-curve transition
-        # only when CE spiked through PE ~12:55, CE cross-down dot
-        # ~13:38 on reversal; dots sparse. Ours was a square wave:
-        # raw=0.45*VWAPdist% + 1.0*momentum% (cap15) + 0.5*body%,
-        # EMA alpha .5/.3, tanh(sm*.18) -> any 10% option move
-        # saturated +-100 and 1-min noise flipped sign, so every
-        # exit re-armed on a TS flicker (18 trades).
-        # Fix: bounded inputs only. Dominance = tanh(ln(CE/PE)/0.85)
-        # (leg-vs-leg, why PE TS stays +ve while PE< VWAP but PE>>CE);
-        # own-trend = tanh((0.9*PPO + 0.35*dev-vs-EMA30 + 0.3*mom15
-        # capped +-10)/10). Target = 85*dominance + 25*own (PE mirror
-        # dominance), double-EMA smoothed (alpha .28/.20, slower
-        # after first hour .22/.16) and rate-limited to 12 pts/min
-        # so transitions are S-curves, never vertical flips.
+        # TS v3 FAST SQUARE (31 Dec 13:53, Ramesh: still wrong).
+        # Screenshot compare 13:43/13:51 Sensex 81800: OptionStar TS
+        # saturates PE ~+95 / CE ~-100 all morning, flips vertical in
+        # 1-3 bars on CE spike ~12:55, dots at every zero cross,
+        # both legs can be negative in reversal (CE ~-60, PE ~-100).
+        # TS v2 slow sine (+-60, 30-min transitions) was wrong shape.
+        # Fix: dominance ln(CE/PE) + own VWAP-distance + 3-bar momentum,
+        # tanh saturation, single fast EMA alpha 0.85, rate cap
+        # 80 pts/min (near-vertical, not instant), seed at target.
+        # Calibrated: morning CE40/PE330 -> CE -100/PE +100;
+        # spike CE320/PE42 -> CE +100/PE -100; 13:43 CE92/PE85
+        # falling -> CE ~-55 (OptionStar ~-60). Dots = every zero
+        # cross up, like OptionStar (entry flicker controlled in
+        # evaluate: TS>=10 + cooldown + episode lock, not by
+        # distorting TS chart).
         def _cap(v,lim=10.0): return max(-lim,min(lim,v))
-        if ce_ef is None:
-            ce_ef=ce_es=cc; pe_ef=pe_es=pc
-        ce_ef+=0.16*(cc-ce_ef); ce_es+=0.065*(cc-ce_es)
-        pe_ef+=0.16*(pc-pe_ef); pe_es+=0.065*(pc-pe_es)
-        _ref15=bars[max(0,i-15)]
-        def _own(px,ef,es,ref,key):
-            ppo=_cap((ef/es-1)*100.0) if es else 0.0
-            dev=_cap((px/es-1)*100.0) if es else 0.0
-            mom=_cap((px/float(ref[key])-1)*100.0) if float(ref[key]) else 0.0
-            return math.tanh((0.9*ppo+0.35*dev+0.3*mom)/10.0)
-        _dom=math.tanh(math.log(cc/pc)/0.85) if cc>0 and pc>0 else 0.0
-        ce_target=max(-100.0,min(100.0,70.0*_dom+35.0*_own(cc,ce_ef,ce_es,_ref15,"cc")))
-        pe_target=max(-100.0,min(100.0,-70.0*_dom+35.0*_own(pc,pe_ef,pe_es,_ref15,"pc")))
-        _a1=0.28 if i<60 else 0.22; _a2=0.20 if i<60 else 0.16
-        if ce_sm1 is None:  # seed near dominance, not 0 (no fake early cross)
-            ce_sm1=ce_sm=0.35*ce_target; pe_sm1=pe_sm=0.35*pe_target
-        ce_sm1+=_a1*(ce_target-ce_sm1); pe_sm1+=_a1*(pe_target-pe_sm1)
-        ce_sm+=_a2*(ce_sm1-ce_sm); pe_sm+=_a2*(pe_sm1-pe_sm)
-        def _rate(new,prev):
-            if prev is None: return new
-            return prev+max(-12.0,min(12.0,new-prev))
-        ce_ts=_rate(max(-100.0,min(100.0,ce_sm)),ce_ts_prev)
-        pe_ts=_rate(max(-100.0,min(100.0,pe_sm)),pe_ts_prev)
-        # Confirmed zero-cross dots (OptionStar dots are sparse):
-        # dot only when TS crosses 0 AND reaches +10; re-arm only
-        # after TS falls below -10 (hysteresis, no zero-flicker dots).
-        ce_ts_dot=bool(ce_dot_armed and ce_ts>=10.0 and (ce_ts_prev is None or ce_ts_prev<10.0))
-        pe_ts_dot=bool(pe_dot_armed and pe_ts>=10.0 and (pe_ts_prev is None or pe_ts_prev<10.0))
-        if ce_ts_dot: ce_dot_armed=False
-        if pe_ts_dot: pe_dot_armed=False
-        if ce_ts<=-10.0: ce_dot_armed=True
-        if pe_ts<=-10.0: pe_dot_armed=True
+        _dom=math.log(cc/pc) if cc>0 and pc>0 else 0.0
+        _r3=bars[max(0,i-3)]
+        _ce_dist0=((cc-ce_vw)/ce_vw*100.0) if ce_vw else 0.0
+        _pe_dist0=((pc-pe_vw)/pe_vw*100.0) if pe_vw else 0.0
+        _ce_mom3=_cap((cc/float(_r3["cc"])-1)*100.0,15.0) if float(_r3["cc"]) else 0.0
+        _pe_mom3=_cap((pc/float(_r3["pc"])-1)*100.0,15.0) if float(_r3["pc"]) else 0.0
+        ce_target=100.0*math.tanh(1.8*_dom+0.5*math.tanh(_ce_dist0/10.0)+0.4*math.tanh(_ce_mom3/5.0))
+        pe_target=100.0*math.tanh(-1.8*_dom+0.5*math.tanh(_pe_dist0/10.0)+0.4*math.tanh(_pe_mom3/5.0))
+        if ce_ts_prev is None:  # seed at target, no fake early cross
+            ce_ts,pe_ts=ce_target,pe_target
+        else:
+            ce_ts=ce_ts_prev+max(-80.0,min(80.0,0.85*(ce_target-ce_ts_prev)))
+            pe_ts=pe_ts_prev+max(-80.0,min(80.0,0.85*(pe_target-pe_ts_prev)))
+        ce_ts=max(-100.0,min(100.0,ce_ts)); pe_ts=max(-100.0,min(100.0,pe_ts))
+        ce_ts_dot=bool(ce_ts_prev is not None and ce_ts_prev<=0.0<ce_ts)
+        pe_ts_dot=bool(pe_ts_prev is not None and pe_ts_prev<=0.0<pe_ts)
         ce_ts_prev,pe_ts_prev=ce_ts,pe_ts
         ce_streak=ce_streak+1 if ce_ts>0 else 0
         pe_streak=pe_streak+1 if pe_ts>0 else 0
@@ -1698,6 +1690,18 @@ def _simple_series(bars, manual_poc=None):
         _sa=0.25 if i<60 else 0.18
         str_ema=_sa*_str_raw+(1-_sa)*(str_ema or 0.0)
         str_v=str_ema
+        # STR leg scale (31 Dec 13:53, Ramesh: STR not clear):
+        # OptionStar STR panel is -120..+60, PE ~+30 / CE ~-75
+        # morning, CE crosses 0 on spike to ~+20. Raw str_v ~+-11
+        # plotted autoscale with Gamma lines = unreadable. Scale
+        # legs asymmetric (negative side amplified, like screenshot):
+        # ce_str/pe_str display values; str_v/range_bound unchanged,
+        # STR still optional/display only, never a gate.
+        def _str_scale(v):
+            # positive leg caps ~+40, negative leg ~-95 (screenshot:
+            # PE +30/CE -75 morning, CE +20 after spike)
+            return round(40.0*math.tanh(v/7.0) if v>=0 else -95.0*math.tanh(-v/7.0),2)
+        ce_str_v=_str_scale(str_v); pe_str_v=_str_scale(-str_v)
         recent_crosses=sum(1 for x in crosses if i-x<30)
         range_bound=bool(abs(str_v)<2.0 or recent_crosses>=3)
         # TS>0 priority gate; streak>=3 (continue dot) optional, shown only.
@@ -1732,7 +1736,7 @@ def _simple_series(bars, manual_poc=None):
             if ce_ts>=pe_ts: pe_strong=False
             else: ce_strong=False
         out.append({"t":str(b.get("t","")),"ce_ts":round(ce_ts,2),"pe_ts":round(pe_ts,2),
-            "ce_str":round(str_v,3),"pe_str":round(-str_v,3),"str_zero":round(str_v,3),
+            "ce_str":ce_str_v,"pe_str":pe_str_v,"str_zero":round(str_v,3),
             "gamma_ce":round(gamma_ema,3),"gamma_pe":round(-gamma_ema,3),
             "ce_ts_streak":ce_streak,"pe_ts_streak":pe_streak,"ce_ts_dot":ce_ts_dot,"pe_ts_dot":pe_ts_dot,
             "ce_cross_age":ce_cross_age,"pe_cross_age":pe_cross_age,
@@ -1774,8 +1778,20 @@ def compute_simple_rule(bars, trades_today=0, cfg=None, manual_poc=None):
         "ce":{"price":round(float(b["cc"]),2),"str":last["ce_str"],"ts":last["ce_ts"],"ts_streak":last["ce_ts_streak"],"dot_continue":last["ce_ts_streak"]>=3,"gamma":last["gamma_ce"],"poc":last["ce_poc"],"poc_auto":last.get("ce_poc_auto",0),"poc_manual":last.get("ce_poc_manual",False),"vwap":last["ce_vwap"],"price_cross":bool(float(b["cc"])>float(b["pc"])),"above_vwap_poc":last.get("ce_above_vwap_poc",False),"extended":last.get("ce_extended",False),"strong":last["ce_strong"]},
         "pe":{"price":round(float(b["pc"]),2),"str":last["pe_str"],"ts":last["pe_ts"],"ts_streak":last["pe_ts_streak"],"dot_continue":last["pe_ts_streak"]>=3,"gamma":last["gamma_pe"],"poc":last["pe_poc"],"poc_auto":last.get("pe_poc_auto",0),"poc_manual":last.get("pe_poc_manual",False),"vwap":last["pe_vwap"],"price_cross":bool(float(b["pc"])>float(b["cc"])),"above_vwap_poc":last.get("pe_above_vwap_poc",False),"extended":last.get("pe_extended",False),"strong":last["pe_strong"]},
         "series":series[-60:],
-        "rule":f"Price cross other + TS>0 = STRONG BUY (STR optional/late, no gate; Gamma removed; POC alert only, below POC discounted); Exit % only: Target {cfg['target_pct']:g}% (range/2nd {cfg['target_pct_small']:g}%), SL {cfg['sl_pct']:g}%"}
+        "trail_mode":cfg["trail_mode"],"trail_step_pct":cfg["trail_step_pct"],"rule":f"Price cross other + TS>0 = STRONG BUY (STR optional, Gamma removed, POC alert only); {'Trend trail: target '+format(cfg['target_pct'],'g')+'% activates '+format(cfg['trail_step_pct'],'g')+'% step SL, exit TS cross down / price cross back / trail SL; range fixed '+format(cfg['target_pct_small'],'g')+'%' if cfg['trail_mode']=='trend' else 'Fixed target '+format(cfg['target_pct'],'g')+'% (range/2nd '+format(cfg['target_pct_small'],'g')+'%)'}, SL {cfg['sl_pct']:g}%"}
 
+def _trend_trail_sl(entry_px, peak_px, step_pct=5.0):
+    """Stepped trend-trail SL: locks one step behind peak profit.
+    peak +10% step5 -> SL entry+5%; +15% -> +10%; +5% -> entry.
+    Returns 0 before first full step."""
+    try:
+        entry_px=float(entry_px); peak_px=float(peak_px); step_pct=max(1.0,min(20.0,float(step_pct)))
+    except Exception: return 0.0
+    if entry_px<=0 or peak_px<=entry_px: return 0.0
+    import math as _m
+    steps=int(_m.floor(((peak_px/entry_px)-1.0)*100.0/step_pct + 1e-9))
+    if steps<1: return 0.0
+    return round(entry_px*(1.0+max(0,steps-1)*step_pct/100.0),2)
 def _simple_sl(entry_px, lows=None, sl_pct=8.0):
     """SL % only (31 Dec 13:23): entry x (1 - sl_pct/100). Swing-low
     SL removed with Gamma exit; `lows` kept for call compatibility."""
@@ -2006,6 +2022,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
     active_dir=0; trades_cnt=0; replay_trades=0; hist_trades=0; entry_mins=0; last_exit_idx=-100; last_exit_reason=""
     _cfg=_simple_cfg()
     entry_px=peak_px=sl_px=init_sl_px=target_px=0.0; target_pct=_cfg["target_pct"]
+    trade_trail=False; trail_active=False; step_trail_px=0.0; prev_held_ts=0.0
     entry_idx=-1; entry_t="--:--"; side=""; sl_source=""
     swing_low_px=swing_sl_px=0.0
     pills=[]; markers=[]; closed=[]
@@ -2032,17 +2049,29 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
             held_hi=ch if active_dir==1 else ph
             held_lo=cl if active_dir==1 else pl
             peak_px=max(peak_px,held_hi)
-            # Exit % only: no swing-trail ratchet, no Gamma exit.
-            target_hit=held_hi>=target_px>0
-            # SL on CLOSE/live price, not wick low: expiry 1m ranges are
-            # huge (31 Dec Sensex PE entry 270, 10:28 wick low 248 but
-            # close 258, target hit 10:31). Target keeps high-touch.
+            other_px=pc if active_dir==1 else cc
+            held_ts=pt.get("ce_ts",0) if active_dir==1 else pt.get("pe_ts",0)
+            # Trend capture: target activates stepped trail, not exit.
+            if trade_trail and peak_px>=target_px>0:
+                trail_active=True
+                _cand=_trend_trail_sl(entry_px,peak_px,_cfg["trail_step_pct"])
+                if _cand>step_trail_px: step_trail_px=_cand
+                if step_trail_px>sl_px:
+                    sl_px=step_trail_px; sl_source=f"trend_trail_{_cfg['trail_step_pct']:g}pct"
+            target_hit=(not trade_trail) and held_hi>=target_px>0
+            # SL on CLOSE/live price, not wick low. Target high-touch.
             sl_hit=held_px<=sl_px
-            if eod or target_hit or sl_hit:
-                if target_hit and not sl_hit:
+            ts_cross_down=bool(trade_trail and prev_held_ts>0 and held_ts<=0)
+            price_cross_back=bool(trade_trail and held_px<=other_px)
+            if eod or target_hit or sl_hit or ts_cross_down or price_cross_back:
+                if sl_hit:
+                    ex_px=sl_px; reason="trend_trail_sl" if trail_active else "percent_sl"; tag="📈 TRAIL SL" if trail_active else "🛑 SL"
+                elif ts_cross_down:
+                    ex_px=held_px; reason="ts_cross_down"; tag="📉 TS CROSS DOWN"
+                elif price_cross_back:
+                    ex_px=held_px; reason="price_cross_back"; tag="↩ PRICE CROSS BACK"
+                elif target_hit:
                     ex_px=target_px; reason=f"target_{target_pct:g}pct"; tag=f"🎯 TARGET {target_pct:g}%"
-                elif sl_hit:
-                    ex_px=sl_px; reason="percent_sl"; tag="🛑 SL"
                 else:
                     ex_px=held_px; reason="eod_1515"; tag="⏰ 3:15 EXIT"
                 last_exit_reason=reason; pts=round(ex_px-entry_px,2)
@@ -2052,14 +2081,16 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
                         "pts":pts,"rs":round(pts*lot_qty,0),"tag":tag,"peak":round(peak_px,2),
                         "trail_sl":round(sl_px,2),"locked_pts":round(sl_px-entry_px,2),
                         "locked_rs":round((sl_px-entry_px)*lot_qty,0),
-                        "swing_low":swing_low_px,"swing_sl":swing_sl_px,"step_trail_sl":0.0,
+                        "swing_low":swing_low_px,"swing_sl":swing_sl_px,"step_trail_sl":round(step_trail_px,2),
+                        "trail_mode":_cfg["trail_mode"],"trade_trail":trade_trail,"trail_active":trail_active,"trail_step_pct":_cfg["trail_step_pct"],
                         "sl_source":sl_source,"exit_reason":reason,
                         "target_px":round(target_px,2),"target_pct":target_pct})
                     pills.append({"t":ts,"txt":f"{tag} @ ₹{ex_px:.2f} ({pts:+.1f})","clr":"#16a34a" if pts>=0 else "#dc2626"})
                 markers.append({"idx":i,"px":round(ex_px,2),"lbl":f"✖ {pts:+.0f}","clr":"#eab308","above":True,"entry":entry_px,"sl":sl_px,"t":ts})
                 episode_lock_dir=active_dir; retest_since_exit=False; ts_reset_since_exit=False
-                active_dir=0; last_exit_idx=i
+                active_dir=0; last_exit_idx=i; trade_trail=False; trail_active=False; step_trail_px=0.0
                 continue
+        if active_dir!=0: prev_held_ts=pt.get("ce_ts",0) if active_dir==1 else pt.get("pe_ts",0)
         # Episode re-arm (31 Dec TS fix): old reset on TS<=0 flicker
         # + price<=VWAP*1.03 retest (true almost all morning for PE)
         # re-entered the SAME episode after every target/SL = 18
@@ -2115,29 +2146,34 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
                     entry_px=pc; sl_px,sl_source=_simple_sl(pc,pe_l_h,_cfg["sl_pct"]); side="PUT"
                 if 0<sl_px<entry_px:
                     init_sl_px=sl_px; target_px=round(entry_px*(1+target_pct/100.0),2)
+                    trade_trail=bool(_cfg["trail_mode"]=="trend" and not pt["range_bound"]); trail_active=False; step_trail_px=0.0
+                    prev_held_ts=pt.get("ce_ts",0) if want==1 else pt.get("pe_ts",0)
                     active_dir=want; hist_trades+=1
                     if _replay_phase: replay_trades+=1
                     else: trades_cnt+=1
                     peak_px=entry_px; entry_t=ts; entry_idx=i; entry_mins=mins
                     swing_low_px=swing_sl_px=0.0; retest_since_exit=False; ts_reset_since_exit=False
                     lbl="STRONG CE BUY" if want==1 else "STRONG PE BUY"
-                    pills.append({"t":ts,"txt":f"▲ {lbl} ₹{entry_px:.2f} | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source})","clr":"#059669" if want==1 else "#dc2626"})
+                    pills.append({"t":ts,"txt":f"▲ {lbl} ₹{entry_px:.2f} | {'Trail@' if trade_trail else 'Target '} {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source})","clr":"#059669" if want==1 else "#dc2626"})
                     markers.append({"idx":i,"px":entry_px,"lbl":f"▲ {'CE' if want==1 else 'PE'} STRONG","clr":"#059669" if want==1 else "#dc2626","above":False,"entry":entry_px,"sl":sl_px,"t":ts})
     last_b=bars[-1]; last_pt=series[-1] if series else {}
     open_pts=round((float(last_b["cc"]) if active_dir==1 else float(last_b["pc"]))-entry_px,2) if active_dir else 0.0
     if active_dir:
         peak_px=max(peak_px,float(last_b.get("ch",last_b["cc"]) if active_dir==1 else last_b.get("ph",last_b["pc"])))
+        if trade_trail and peak_px>=target_px>0:
+            trail_active=True; step_trail_px=max(step_trail_px,_trend_trail_sl(entry_px,peak_px,_cfg["trail_step_pct"]))
+            if step_trail_px>sl_px: sl_px=step_trail_px; sl_source=f"trend_trail_{_cfg['trail_step_pct']:g}pct"
     locked_pts=round(sl_px-entry_px,2) if active_dir else 0.0
     if active_dir==1:
-        st_txt=f"🔥 STRONG CE BUY @ ₹{entry_px:.2f} ({open_pts:+.1f}p) | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source}) | Exit % only"
+        st_txt=f"🔥 STRONG CE BUY @ ₹{entry_px:.2f} ({open_pts:+.1f}p) | {'TREND TRAIL ON' if trail_active else ('Trail@'+format(target_pct,'g')+'% ₹'+format(target_px,'.2f') if trade_trail else 'Target '+format(target_pct,'g')+'% ₹'+format(target_px,'.2f'))} | SL ₹{sl_px:.2f} ({sl_source})"
         st_bg="#059669"
     elif active_dir==-1:
-        st_txt=f"🔥 STRONG PE BUY @ ₹{entry_px:.2f} ({open_pts:+.1f}p) | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source}) | Exit % only"
+        st_txt=f"🔥 STRONG PE BUY @ ₹{entry_px:.2f} ({open_pts:+.1f}p) | {'TREND TRAIL ON' if trail_active else ('Trail@'+format(target_pct,'g')+'% ₹'+format(target_px,'.2f') if trade_trail else 'Target '+format(target_pct,'g')+'% ₹'+format(target_px,'.2f'))} | SL ₹{sl_px:.2f} ({sl_source})"
         st_bg="#dc2626"
     else:
         nxt=_cfg["target_pct_small"] if (last_pt.get("range_bound") or trades_cnt>=1) else _cfg["target_pct"]
         st_txt=(f"⏸ WAIT [{_guard_reason}] · Live ({trades_cnt}/{'∞' if _cfg['max_trades_live']==0 else _cfg['max_trades_live']}) · History {hist_trades} trades" if _guard_blocked else
-                f"⏸ WAIT [SIMPLE: Price cross other + TS>0 only (STR optional, Gamma removed, POC alert only) · Target {nxt:g}% · SL {_cfg['sl_pct']:g}% · Entry till {_cfg['entry_until']}] · Live ({trades_cnt}/{'∞' if _cfg['max_trades_live']==0 else _cfg['max_trades_live']}) · History {hist_trades}/{'∞' if _cfg['max_trades_history']==0 else _cfg['max_trades_history']} trades")
+                f"⏸ WAIT [SIMPLE: Price cross other + TS>0 only · {'Trend trail '+format(_cfg['trail_step_pct'],'g')+'% steps (range fixed)' if _cfg['trail_mode']=='trend' else 'Fixed target'} · Target {nxt:g}% · SL {_cfg['sl_pct']:g}% · Entry till {_cfg['entry_until']}] · Live ({trades_cnt}/{'∞' if _cfg['max_trades_live']==0 else _cfg['max_trades_live']}) · History {hist_trades}/{'∞' if _cfg['max_trades_history']==0 else _cfg['max_trades_history']} trades")
         st_bg="#334155"
     realized=round(sum(t["pts"] for t in closed),2); net_pts=round(realized+open_pts,2)
     hist=list(reversed(closed))
@@ -2148,7 +2184,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
             "pts":open_pts,"rs":round(open_pts*lot_qty,0),"tag":"🟢 RUNNING",
             "peak":round(peak_px,2),"trail_sl":round(sl_px,2),"locked_pts":locked_pts,
             "locked_rs":round(locked_pts*lot_qty,0),"swing_low":swing_low_px,"swing_sl":swing_sl_px,
-            "step_trail_sl":0.0,"sl_source":sl_source,"exit_reason":"",
+            "step_trail_sl":round(step_trail_px,2),"trail_mode":_cfg["trail_mode"],"trade_trail":trade_trail,"trail_active":trail_active,"trail_step_pct":_cfg["trail_step_pct"],"sl_source":sl_source,"exit_reason":"",
             "target_px":round(target_px,2),"target_pct":target_pct})
     _live_closed=[t for t in closed if not t.get("replay")]
     _live_realized=round(sum(t["pts"] for t in _live_closed),2)
@@ -2165,17 +2201,20 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
         "poc_guard":_pguard,"parity_guard":_parity_g,"guard_blocked":_guard_blocked,
         "guard_reason":_guard_reason,"data_context":context or _data_ctx(),
         "open_replay":bool(active_dir and entry_mins<st_mins)}
+    _locked_pct=max(0.0,(step_trail_px/entry_px-1.0)*100.0) if (active_dir and entry_px>0 and step_trail_px>0) else 0.0
+    _trail_next_sl=round(entry_px*(1.0+(_locked_pct+_cfg['trail_step_pct'])/100.0),2) if (active_dir and trail_active) else 0.0
+    _trail_next_peak=round(entry_px*(1.0+(_locked_pct+2*_cfg['trail_step_pct'])/100.0),2) if (active_dir and trail_active) else (round(target_px,2) if (active_dir and trade_trail) else 0.0)
     sig_obj={"status":st_txt,"bg":st_bg,"dir":active_dir,"trades":trades_cnt,"history_trades":hist_trades,"replay_trades":replay_trades,"entry_replay":bool(active_dir and entry_mins<st_mins),
         "entry":round(entry_px,2),"sl":round(sl_px,2),"sl_pts":round(sl_px-entry_px,1) if active_dir else 0.0,
         "peak":round(peak_px,2),"side":side,"time":entry_t,
         "target_px":round(target_px,2) if active_dir else 0.0,"target_pct":target_pct if active_dir else 0.0,
         "trail_sl":round(sl_px,2) if active_dir else 0.0,"swing_low":swing_low_px,"swing_sl":swing_sl_px,
-        "step_trail_sl":0.0,"sl_source":sl_source if active_dir else "",
+        "step_trail_sl":round(step_trail_px,2) if active_dir else 0.0,"trail_mode":_cfg["trail_mode"],"trade_trail":bool(active_dir and trade_trail),"trail_active":bool(active_dir and trail_active),"trail_step_pct":_cfg["trail_step_pct"],"sl_source":sl_source if active_dir else "",
         "exit_reason":last_exit_reason,"last_exit_reason":last_exit_reason,"swing_display_only":False,
-        "smi_hold":False,"smi_strong_dir":0,"smi_label":"WAIT","profit_trail_active":False,
+        "smi_hold":False,"smi_strong_dir":0,"smi_label":"WAIT","profit_trail_active":bool(active_dir and trail_active),
         "locked_pts":locked_pts,"locked_rs":round(locked_pts*lot_qty,0),
-        "trail_next_step_sl":0.0,"trail_next_peak":0.0,
-        "trail_rule":f"Simple rule: price cross other + TS>0 only (STR optional, Gamma removed); exit % only target {_cfg['target_pct']:g}% (range/2nd {_cfg['target_pct_small']:g}%), SL {_cfg['sl_pct']:g}%, entries till {_cfg['entry_until']}",
+        "trail_next_step_sl":_trail_next_sl,"trail_next_peak":_trail_next_peak,
+        "trail_rule":f"Price cross other + TS>0; {'trend trail '+format(_cfg['trail_step_pct'],'g')+'% SL steps after '+format(_cfg['target_pct'],'g')+'%, exit TS cross down/price cross back/trail SL, range fixed '+format(_cfg['target_pct_small'],'g')+'%' if _cfg['trail_mode']=='trend' else 'fixed target '+format(_cfg['target_pct'],'g')+'% (range/2nd '+format(_cfg['target_pct_small'],'g')+'%)'}, SL {_cfg['sl_pct']:g}%, entries till {_cfg['entry_until']}",
         "simple_config":_cfg,"manual_poc":_manual_poc(),
         "peak_profit_pts":round(peak_px-entry_px,2) if active_dir else 0.0,
         "ce_mid":0.0,"pe_mid":0.0,"orb_tgts":[round(target_px,2)] if active_dir else [],
@@ -2637,13 +2676,13 @@ def api_cfg():
             state["start_hm"] = datetime.now(IST).strftime("%H:%M") if state["auto_trade"] else "09:15"
             log_order(f"MODE -> {'LIVE TRADE (REAL DHAN)' if state['auto_trade'] else 'PAPER TRADE (FULL DAY P&L)'}")
             return jsonify({"ok": True})
-        if any(k in d for k in ("simple_target_pct","simple_target_pct_small","simple_sl_pct","simple_max_trades_history","simple_max_trades_live","simple_entry_until")):
-            _sc=state.setdefault("simple_config",{"target_pct":10.0,"target_pct_small":5.0,"sl_pct":8.0,"max_trades_history":0,"max_trades_live":3,"entry_until":"15:15"})
-            for _dk,_k in (("simple_target_pct","target_pct"),("simple_target_pct_small","target_pct_small"),("simple_sl_pct","sl_pct"),("simple_max_trades_history","max_trades_history"),("simple_max_trades_live","max_trades_live"),("simple_entry_until","entry_until")):
+        if any(k in d for k in ("simple_target_pct","simple_target_pct_small","simple_sl_pct","simple_trail_mode","simple_trail_step_pct","simple_max_trades_history","simple_max_trades_live","simple_entry_until")):
+            _sc=state.setdefault("simple_config",{"target_pct":10.0,"target_pct_small":5.0,"sl_pct":8.0,"trail_mode":"trend","trail_step_pct":5.0,"max_trades_history":0,"max_trades_live":3,"entry_until":"15:15"})
+            for _dk,_k in (("simple_target_pct","target_pct"),("simple_target_pct_small","target_pct_small"),("simple_sl_pct","sl_pct"),("simple_trail_mode","trail_mode"),("simple_trail_step_pct","trail_step_pct"),("simple_max_trades_history","max_trades_history"),("simple_max_trades_live","max_trades_live"),("simple_entry_until","entry_until")):
                 if _dk in d: _sc[_k]=d[_dk]
             state["simple_config"]=_simple_cfg(_sc)  # clamp/sanitise
             state["max_trades"]=state["simple_config"]["max_trades_live"]; state.setdefault("risk",{})["max_trades_day"]=state["max_trades"]
-            log_order(f"SIMPLE -> Target {state['simple_config']['target_pct']:g}% · Range/2nd {state['simple_config']['target_pct_small']:g}% · SL {state['simple_config']['sl_pct']:g}% · History max {state['simple_config']['max_trades_history'] or 'unlimited'} · Live max {state['simple_config']['max_trades_live'] or 'unlimited'} · Entry till {state['simple_config']['entry_until']}")
+            log_order(f"SIMPLE -> Target {state['simple_config']['target_pct']:g}% · Range/2nd {state['simple_config']['target_pct_small']:g}% · SL {state['simple_config']['sl_pct']:g}% · Trail {state['simple_config']['trail_mode']} {state['simple_config']['trail_step_pct']:g}% steps · History max {state['simple_config']['max_trades_history'] or 'unlimited'} · Live max {state['simple_config']['max_trades_live'] or 'unlimited'} · Entry till {state['simple_config']['entry_until']}")
             if dhan_client["api"]:
                 threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
             return jsonify({"ok": True, "simple_config": state["simple_config"]})
@@ -2944,16 +2983,16 @@ HTML += '<div class="kpi" id="cprBox" style="margin:4px 0;display:none"><span>CP
 HTML += '<div style="font-size:11px;font-weight:800;margin-top:4px">Prev Day H <input id="cprH" type="number" step="0.05" style="width:82px"> L <input id="cprL" type="number" step="0.05" style="width:82px"> C <input id="cprC" type="number" step="0.05" style="width:82px"> <button onclick="saveCpr()" style="background:#334155">Set CPR</button> <span style="color:var(--sub)">(blank = auto)</span></div></div>'
 HTML += '<div class="box" style="overflow-x:auto" id="scrollWrap"><canvas id="cv" height="270"></canvas>'
 HTML += '<div id="tsPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
-HTML += '<div style="font-size:10px;font-weight:800;color:#38bdf8;padding-left:10px">DUAL CE (BLUE) & PE (RED) TRENDSCALPER (-100 TO +100) - ZERO CROSSOVER DOTS</div>'
+HTML += '<div style="font-size:10px;font-weight:800;color:#38bdf8;padding-left:10px">TS TRENDSCALPER CE (BLUE) / PE (RED) -100 TO +100 - DOT = ZERO CROSS UP - BUY NEEDS TS>0 + PRICE CROSS</div>'
 HTML += '<canvas id="tsCv" height="145"></canvas></div>'
 HTML += '<div id="strGammaWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
-HTML += '<div style="font-size:10px;font-weight:800;color:#f59e0b;padding-left:10px">STR (CE GREEN / PE RED) + GAMMASCALPER (CE TEAL / PE PINK) - ZERO LINE</div>'
-HTML += '<canvas id="strGammaCv" height="110"></canvas></div>'
+HTML += '<div style="font-size:10px;font-weight:800;color:#f59e0b;padding-left:10px">STR CE (GREEN) / PE (RED) - SCALE +60 TO -120 - ZERO CROSS = TRIANGLE (STR optional, not a gate)</div>'
+HTML += '<canvas id="strGammaCv" height="130"></canvas></div>'
 HTML += '<div id="smiPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px;display:none">'
 HTML += '<div style="font-size:10px;font-weight:800;color:#f59e0b;padding-left:10px">SMI BARS - <span style="color:#10b981">GREEN = CALL</span> / <span style="color:#ef4444">RED = PUT</span> - &#9670; = VOLUME SPIKE (x = multiple) &nbsp;<span id="smiLbl" style="color:var(--sub)"></span></div>'
 HTML += '<canvas id="smiCv" height="110"></canvas></div></div>'
 HTML += '<div id="simpleRule" style="font-size:13px;font-weight:900;text-align:center;margin-top:6px;padding:7px;border-radius:6px;background:var(--bar)">SIMPLE RULE: WAIT</div>'
-HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>TS&gt;0 priority · dot continue optional</span><span>Target %</span><input id="simpleTgtPct" type="number" value="10" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>Range/2nd %</span><input id="simpleTgtSmallPct" type="number" value="5" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>SL %</span><input id="simpleSlPct" type="number" value="8" min="0.5" max="30" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>Max History (0=∞)</span><input id="simpleMaxHist" type="number" value="0" min="0" max="100" step="1" style="width:52px" onchange="saveSimpleCfg()"><span>Max Live (0=∞)</span><input id="simpleMaxLive" type="number" value="3" min="0" max="100" step="1" style="width:52px" onchange="saveSimpleCfg()"><span>Entry Till</span><input id="simpleEntryUntil" type="time" value="15:15" min="09:15" max="15:29" style="width:86px" onchange="saveSimpleCfg()"></div>'
+HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>TS&gt;0 priority · dot continue optional</span><span>Target %</span><input id="simpleTgtPct" type="number" value="10" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>Range/2nd %</span><input id="simpleTgtSmallPct" type="number" value="5" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>Trail</span><select id="simpleTrailMode" onchange="saveSimpleCfg()"><option value="trend" selected>Trend</option><option value="fixed">Fixed</option></select><span>Step %</span><input id="simpleTrailStepPct" type="number" value="5" min="1" max="20" step="0.5" style="width:46px" onchange="saveSimpleCfg()"><span>SL %</span><input id="simpleSlPct" type="number" value="8" min="0.5" max="30" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>Max History (0=∞)</span><input id="simpleMaxHist" type="number" value="0" min="0" max="100" step="1" style="width:52px" onchange="saveSimpleCfg()"><span>Max Live (0=∞)</span><input id="simpleMaxLive" type="number" value="3" min="0" max="100" step="1" style="width:52px" onchange="saveSimpleCfg()"><span>Entry Till</span><input id="simpleEntryUntil" type="time" value="15:15" min="09:15" max="15:29" style="width:86px" onchange="saveSimpleCfg()"></div>'
 HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>Manual POC optional alert only (OptionStar):</span><span>CALL</span><input id="manualCePoc" type="number" min="0" step="0.05" placeholder="optional" style="width:76px" onchange="saveManualPoc()"><span>PUT</span><input id="manualPePoc" type="number" min="0" step="0.05" placeholder="optional" style="width:76px" onchange="saveManualPoc()"><button onclick="saveManualPoc()" style="background:#334155">Set POC</button><button onclick="clearManualPoc()" style="background:#7f1d1d">Clear POC</button><span id="manualPocStatus" style="color:var(--sub)">AUTO POC</span></div>'
 HTML += '<div id="dataWarn" style="display:none;background:#7c2d12;color:#ffedd5;padding:6px 12px;font-size:11px;font-weight:800;margin-top:4px"></div>'
 HTML += '<div id="dirBig" style="font-size:26px;font-weight:900;text-align:center;margin-top:6px">WAIT</div>'
@@ -3087,13 +3126,13 @@ async function saveCpr(){
   try{ await fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cpr_prev_high:h,cpr_prev_low:l,cpr_prev_close:c})}); }catch(e){}
 }
 async function saveSimpleCfg(){
-  const t=Number(document.getElementById('simpleTgtPct').value||10), s=Number(document.getElementById('simpleTgtSmallPct').value||5), sl=Number(document.getElementById('simpleSlPct').value||8), mh=Number(document.getElementById('simpleMaxHist').value||0), ml=Number(document.getElementById('simpleMaxLive').value||0), eu=document.getElementById('simpleEntryUntil').value||'15:15';
-  try{ localStorage.setItem('ot_simple_cfg',JSON.stringify({t:t,s:s,sl:sl,mh:mh,ml:ml,eu:eu})); }catch(e){}
-  try{ await fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({simple_target_pct:t,simple_target_pct_small:s,simple_sl_pct:sl,simple_max_trades_history:mh,simple_max_trades_live:ml,simple_entry_until:eu})}); }catch(e){}
+  const t=Number(document.getElementById('simpleTgtPct').value||10), s=Number(document.getElementById('simpleTgtSmallPct').value||5), sl=Number(document.getElementById('simpleSlPct').value||8), tm=document.getElementById('simpleTrailMode').value||'trend', tsp=Number(document.getElementById('simpleTrailStepPct').value||5), mh=Number(document.getElementById('simpleMaxHist').value||0), ml=Number(document.getElementById('simpleMaxLive').value||0), eu=document.getElementById('simpleEntryUntil').value||'15:15';
+  try{ localStorage.setItem('ot_simple_cfg',JSON.stringify({t:t,s:s,sl:sl,tm:tm,tsp:tsp,mh:mh,ml:ml,eu:eu})); }catch(e){}
+  try{ await fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({simple_target_pct:t,simple_target_pct_small:s,simple_sl_pct:sl,simple_trail_mode:tm,simple_trail_step_pct:tsp,simple_max_trades_history:mh,simple_max_trades_live:ml,simple_entry_until:eu})}); }catch(e){}
 }
 (function(){ try{ const v=JSON.parse(localStorage.getItem('ot_simple_cfg')||'null');
-  if(v){ document.getElementById('simpleTgtPct').value=v.t??10; document.getElementById('simpleTgtSmallPct').value=v.s??5; document.getElementById('simpleSlPct').value=v.sl??8; document.getElementById('simpleMaxHist').value=v.mh??0; document.getElementById('simpleMaxLive').value=v.ml??3; document.getElementById('simpleEntryUntil').value=v.eu??'15:15';
-    fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({simple_target_pct:v.t??10,simple_target_pct_small:v.s??5,simple_sl_pct:v.sl??8,simple_max_trades_history:v.mh??0,simple_max_trades_live:v.ml??3,simple_entry_until:v.eu??'15:15'})}); }
+  if(v){ document.getElementById('simpleTgtPct').value=v.t??10; document.getElementById('simpleTgtSmallPct').value=v.s??5; document.getElementById('simpleSlPct').value=v.sl??8; document.getElementById('simpleTrailMode').value=v.tm??'trend'; document.getElementById('simpleTrailStepPct').value=v.tsp??5; document.getElementById('simpleMaxHist').value=v.mh??0; document.getElementById('simpleMaxLive').value=v.ml??3; document.getElementById('simpleEntryUntil').value=v.eu??'15:15';
+    fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({simple_target_pct:v.t??10,simple_target_pct_small:v.s??5,simple_sl_pct:v.sl??8,simple_trail_mode:v.tm??'trend',simple_trail_step_pct:v.tsp??5,simple_max_trades_history:v.mh??0,simple_max_trades_live:v.ml??3,simple_entry_until:v.eu??'15:15'})}); }
 }catch(e){} })();
 
 let _pendingManualPoc=null; let _manualPocPostedKey=''; let _manualPocEditTs=0;
@@ -3396,16 +3435,43 @@ HTML += """
 function drawStrGamma(d){
   const el=document.getElementById('strGammaCv'); if(!el||!d.chart||!d.chart.length) return;
   const wrap=document.getElementById('scrollWrap');
-  const w=Math.max(wrap.clientWidth-18, d.chart.length*pxPerBar+90), h=110;
+  const w=Math.max(wrap.clientWidth-18, d.chart.length*pxPerBar+90), h=130;
   el.width=w; el.height=h; el.style.width=w+'px';
   const ctx=el.getContext('2d'); ctx.clearRect(0,0,w,h);
-  const vals=[]; d.chart.forEach(pt=>{vals.push(pt.ce_str||0,pt.pe_str||0,pt.gamma_ce||0,pt.gamma_pe||0);});
-  const mx=Math.max(20,...vals.map(v=>Math.abs(v)));
-  const toX=i=>12+i*pxPerBar, toY=v=>h/2-(v/mx)*(h/2-8);
-  ctx.strokeStyle='#475569'; ctx.setLineDash([4,4]); ctx.beginPath(); ctx.moveTo(0,toY(0)); ctx.lineTo(w,toY(0)); ctx.stroke(); ctx.setLineDash([]);
-  const line=(key,col)=>{ctx.strokeStyle=col;ctx.lineWidth=2;ctx.beginPath();d.chart.forEach((pt,i)=>{const x=toX(i),y=toY(pt[key]||0);i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.stroke();};
-  line('ce_str','#10b981'); line('pe_str','#ef4444'); line('gamma_ce','#14b8a6'); line('gamma_pe','#f472b6');
-  ctx.font='bold 10px sans-serif'; ctx.fillStyle='#94a3b8'; ctx.fillText('0',w-70,toY(0)+3);
+  // Fixed OptionStar scale -120..+60 (no autoscale), Gamma removed.
+  const toX=i=>12+i*pxPerBar, toY=v=>8+(60-Math.max(-120,Math.min(60,v)))/180*(h-20);
+  ctx.font='bold 9px sans-serif';
+  [60,30,0,-30,-60,-90,-120].forEach(v=>{
+    const y=toY(v);
+    ctx.strokeStyle=v===0?'#e2e8f0':'#334155'; ctx.lineWidth=v===0?1.5:1;
+    ctx.setLineDash(v===0?[]:[2,3]);
+    ctx.beginPath(); ctx.moveTo(12,y); ctx.lineTo(w-66,y); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle=v===0?'#e2e8f0':'#94a3b8';
+    ctx.fillText((v>0?'+':'')+v, w-62, y+3);
+  });
+  const line=(key,col)=>{ctx.strokeStyle=col;ctx.lineWidth=2.5;ctx.beginPath();d.chart.forEach((pt,i)=>{const x=toX(i),y=toY(pt[key]||0);i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.stroke();};
+  line('ce_str','#10b981'); line('pe_str','#ef4444');
+  // Zero-cross triangles, like OptionStar STR markers.
+  for(let i=1;i<d.chart.length;i++){
+    [['ce_str','#10b981',-1],['pe_str','#ef4444',1]].forEach(([k,col,side])=>{
+      const a=d.chart[i-1][k]||0, b=d.chart[i][k]||0;
+      if(a<=0&&b>0||a>=0&&b<0){
+        const x=toX(i), y=toY(0), up=b>0;
+        ctx.fillStyle=col; ctx.beginPath();
+        ctx.moveTo(x,y+(up?-7:7)); ctx.lineTo(x-5,y+(up?2:-2)); ctx.lineTo(x+5,y+(up?2:-2));
+        ctx.closePath(); ctx.fill();
+      }
+    });
+  }
+  const last=d.chart[d.chart.length-1];
+  ctx.font='bold 11px sans-serif';
+  ctx.fillStyle='#10b981'; ctx.fillText('CE STR '+(last.ce_str??0), w-62, toY(Math.max(-110,Math.min(50,last.ce_str||0)))-6);
+  ctx.fillStyle='#ef4444'; ctx.fillText('PE STR '+(last.pe_str??0), w-62, toY(Math.max(-110,Math.min(50,last.pe_str||0)))+14);
+  if(hoverIdx>=0&&hoverIdx<d.chart.length){
+    const hx=toX(hoverIdx);
+    ctx.setLineDash([2,2]); ctx.strokeStyle='#38bdf8';
+    ctx.beginPath(); ctx.moveTo(hx,6); ctx.lineTo(hx,h-6); ctx.stroke(); ctx.setLineDash([]);
+  }
 }
 function drawTs(d){
   const cv = document.getElementById('tsCv'), wrap = document.getElementById('scrollWrap');
@@ -3423,7 +3489,9 @@ function drawTs(d){
     ctx.fillStyle = c; ctx.font = 'bold 9px sans-serif'; ctx.fillText(lbl, w - 64, y + 3);
   };
   ref(100, '#64748b', new Array(2, 3), '+100');
+  ref(50, '#475569', new Array(2, 3), '+50');
   ref(0,   '#94a3b8', new Array(4, 4), '0');
+  ref(-50, '#475569', new Array(2, 3), '-50');
   ref(-100,'#64748b', new Array(2, 3), '-100');
 
   const tsLine = (k, c) => {
@@ -3433,6 +3501,10 @@ function drawTs(d){
   };
   tsLine('ce_ts', '#38bdf8');
   tsLine('pe_ts', '#f43f5e');
+  const _lastTs=d.chart[d.chart.length-1];
+  ctx.font='bold 11px sans-serif';
+  ctx.fillStyle='#38bdf8'; ctx.fillText('CE '+Math.round(_lastTs.ce_ts||0), w-64, Math.max(12,toY(_lastTs.ce_ts||0)-6));
+  ctx.fillStyle='#f43f5e'; ctx.fillText('PE '+Math.round(_lastTs.pe_ts||0), w-64, Math.min(h-4,toY(_lastTs.pe_ts||0)+14));
 
   const y0 = toY(0);
   ctx.font = 'bold 9px sans-serif';
@@ -3540,6 +3612,7 @@ function handleHover(clientX, clientY){
   const mk = (latestData.sig.markers || new Array()).find(m => Math.abs(m.idx - hoverIdx) <= 1);
   let html = '<b>Time: ' + pt.t + ' IST</b><br><span style="color:#10b981">CE: Rs ' + pt.ce + '</span> | <span style="color:#ef4444">PE: Rs ' + pt.pe + '</span>';
   html += '<br><span style="color:#38bdf8">CE TS: ' + pt.ce_ts + '</span> | <span style="color:#f43f5e">PE TS: ' + pt.pe_ts + '</span>';
+  html += '<br><span style="color:#10b981">CE STR: ' + (pt.ce_str??0) + '</span> | <span style="color:#ef4444">PE STR: ' + (pt.pe_str??0) + '</span> (optional)';
   const _smiPt = (((latestData.phase1 || {}).smi || {}).series || new Array()).find(p => p.t === pt.t);
   if(_smiPt && latestData.ui_config && latestData.ui_config.show_smi === true){ const _cs = Math.round(_smiPt.call_share ?? 50); html += '<br><span style="color:#f59e0b">SMI EMA ' + (_smiPt.bias_pct >= 0 ? '+' : '') + _smiPt.bias_pct + '% | Call ' + _cs + '% / Put ' + (100 - _cs) + '% | Vol ' + (_smiPt.volume_multiple || 0).toFixed(1) + 'x' + (_smiPt.diamond ? ' &#9670;' : '') + '</span>'; }
   if(mk){
@@ -3652,7 +3725,7 @@ HTML += """
     const _sg=d.sig||{};
     const _trail=(_sg.trail_sl||p.trail_sl||0), _next=(_sg.trail_next_step_sl||p.trail_next_step_sl||0), _npeak=(_sg.trail_next_peak||p.trail_next_peak||0);
     const _swing=(_sg.swing_sl||0), _src=(_sg.sl_source||'-');
-    document.getElementById('trailInPnl').innerText = (_sg.target_px>0 ? ('Target '+_sg.target_pct+'%: Rs '+_sg.target_px.toFixed(2)+' | SL: Rs '+_trail.toFixed(2)+' ('+_src+') | Locked '+((_sg.locked_pts||0)>=0?'+':'')+(_sg.locked_pts||0)+'p | Exit % only') : (_trail>0 ? ('Swing SL: Rs '+_swing.toFixed(2)+' | Trail SL: Rs '+_trail.toFixed(2)+' | Locked '+((_sg.locked_pts||p.locked_pts||0)>=0?'+':'')+(_sg.locked_pts||p.locked_pts||0)+'p | Source: '+_src+' | Next 10% SL: Rs '+_next.toFixed(2)+' at Peak Rs '+_npeak.toFixed(2)) : 'Swing SL: - | Trail SL: - | Next 10% SL: -'));
+    document.getElementById('trailInPnl').innerText = (_sg.target_px>0 ? ('Target '+_sg.target_pct+'%: Rs '+_sg.target_px.toFixed(2)+' | SL: Rs '+_trail.toFixed(2)+' ('+_src+') | Locked '+((_sg.locked_pts||0)>=0?'+':'')+(_sg.locked_pts||0)+'p'+(_sg.trail_active?(' | TREND TRAIL ON next SL Rs '+(_next||0).toFixed(2)+' at peak Rs '+(_npeak||0).toFixed(2)):(_sg.trade_trail?' | Trend trail at target':' | Fixed target'))) : (_trail>0 ? ('Swing SL: Rs '+_swing.toFixed(2)+' | Trail SL: Rs '+_trail.toFixed(2)+' | Locked '+((_sg.locked_pts||p.locked_pts||0)>=0?'+':'')+(_sg.locked_pts||p.locked_pts||0)+'p | Source: '+_src+' | Next 10% SL: Rs '+_next.toFixed(2)+' at Peak Rs '+_npeak.toFixed(2)) : 'Swing SL: - | Trail SL: - | Next 10% SL: -'));
     const _co=(d.ce_open||((d.chart||[])[0]||{}).co||0), _po=(d.pe_open||((d.chart||[])[0]||{}).po||0);
     const _cc=_co>d.ce_ltp?'#10b981':'#ef4444', _pc=_po>d.pe_ltp?'#10b981':'#ef4444';
     const _ce=document.getElementById('ceKpi'), _pe=document.getElementById('peKpi');
@@ -3786,7 +3859,7 @@ HTML += """
     document.getElementById('strikeBody').innerHTML = (ph.strike_table||new Array()).map(r=>'<tr'+(r.selected?' style="font-weight:800"':'')+'><td>'+r.strike+(r.selected?' *':'')+'</td><td><span style="color:'+((r.ce_ltp_colour||r.ce_colour)==='green'?'#10b981':'#ef4444')+'"><b>'+(r.ce_ltp||0).toFixed(2)+' '+(r.ce_arrow_vs_open||r.ce_arrow||'')+'</b></span> / <span style="color:'+(r.ce_colour==='green'?'#10b981':'#ef4444')+'">'+(r.ce_sellers_sl||0).toFixed(2)+' '+(r.ce_arrow||'')+'</span></td><td>'+dotHtml(r.ce_dots)+'</td><td><span style="color:'+((r.pe_ltp_colour||r.pe_colour)==='green'?'#10b981':'#ef4444')+'"><b>'+(r.pe_ltp||0).toFixed(2)+' '+(r.pe_arrow_vs_open||r.pe_arrow||'')+'</b></span> / <span style="color:'+(r.pe_colour==='green'?'#10b981':'#ef4444')+'">'+(r.pe_sellers_sl||0).toFixed(2)+' '+(r.pe_arrow||'')+'</span></td><td>'+dotHtml(r.pe_dots)+'</td><td>'+(r.meter||0).toFixed(2)+'</td></tr>').join('');
     const sr=ph.simple_rule||{}; const srEl=document.getElementById('simpleRule');
     const _srCe=sr.ce||{},_srPe=sr.pe||{};
-    srEl.innerText='SIMPLE BUY (Price cross + TS>0, STR optional): '+(sr.label||'WAIT')+' | CE STR '+(_srCe.str??0)+' TS '+(_srCe.ts??0)+' x'+(_srCe.ts_streak??0)+' Gamma '+(_srCe.gamma??0)+' | PE STR '+(_srPe.str??0)+' TS '+(_srPe.ts??0)+' x'+(_srPe.ts_streak??0)+' Gamma '+(_srPe.gamma??0)+' | Target '+(sr.target_pct_next??10)+'%'+(sr.range_bound?' (range)':'')+' | SL '+((sr.config||{}).sl_pct??8)+'% | Exit % only, Gamma removed';
+    srEl.innerText='SIMPLE BUY (Price cross + TS>0, STR optional): '+(sr.label||'WAIT')+' | CE STR '+(_srCe.str??0)+' TS '+(_srCe.ts??0)+' x'+(_srCe.ts_streak??0)+' Gamma '+(_srCe.gamma??0)+' | PE STR '+(_srPe.str??0)+' TS '+(_srPe.ts??0)+' x'+(_srPe.ts_streak??0)+' Gamma '+(_srPe.gamma??0)+' | Target '+(sr.target_pct_next??10)+'%'+(sr.range_bound?' (range)':'')+' | SL '+((sr.config||{}).sl_pct??8)+'% | Trail '+((sr.config||{}).trail_mode??'trend')+' '+((sr.config||{}).trail_step_pct??5)+'% steps, range fixed';
     const _mp=d.manual_poc||ph.manual_poc||{};
     { const _saved=_mpMap()[_mpKey(d)];
       if(_saved && (_saved.ce>0||_saved.pe>0) && ((_saved.ce>0&&!(_mp.ce>0))||(_saved.pe>0&&!(_mp.pe>0)))){
@@ -3797,7 +3870,7 @@ HTML += """
     [['manualCePoc',_mp.ce],['manualPePoc',_mp.pe]].forEach(([id,v])=>{ const el=document.getElementById(id); if(el&&document.activeElement!==el) el.value=(v>0?v:''); });
     const _mpSt=document.getElementById('manualPocStatus');
     if(_mpSt) _mpSt.innerText=(_mp.ce>0||_mp.pe>0)?('POC ALERT ONLY: CALL '+(_mp.ce||'auto')+' / PUT '+(_mp.pe||'auto')+' - below POC discounted, entry allowed'):'POC optional (auto) - alert only, entry not blocked';
-    const _sc=d.simple_config||sr.config||{}; [['simpleTgtPct',_sc.target_pct],['simpleTgtSmallPct',_sc.target_pct_small],['simpleSlPct',_sc.sl_pct],['simpleMaxHist',_sc.max_trades_history],['simpleMaxLive',_sc.max_trades_live],['simpleEntryUntil',_sc.entry_until]].forEach(([id,v])=>{ const el=document.getElementById(id); if(el&&v!=null&&document.activeElement!==el) el.value=v; });
+    const _sc=d.simple_config||sr.config||{}; [['simpleTgtPct',_sc.target_pct],['simpleTgtSmallPct',_sc.target_pct_small],['simpleSlPct',_sc.sl_pct],['simpleTrailMode',_sc.trail_mode],['simpleTrailStepPct',_sc.trail_step_pct],['simpleMaxHist',_sc.max_trades_history],['simpleMaxLive',_sc.max_trades_live],['simpleEntryUntil',_sc.entry_until]].forEach(([id,v])=>{ const el=document.getElementById(id); if(el&&v!=null&&document.activeElement!==el) el.value=v; });
     srEl.style.color=sr.strong_dir===1?'#10b981':(sr.strong_dir===-1?'#ef4444':'#94a3b8');
     const dw=document.getElementById('dataWarn'); const dwTxt=d.data_warning||((ph.data_quality||{}).warning||'');
     if(dwTxt){dw.style.display='block';dw.innerText='⚠️ '+dwTxt;}else dw.style.display='none';
