@@ -58,11 +58,14 @@ state = {
     "risk": {"auto_lots": 1, "max_trades_day": 3, "max_consecutive_losses": 2,
              "daily_loss_stop_rs": -2500, "blocked": False, "reason": "",
              "consecutive_losses": 0, "net_rs": 0.0},
-    "live_pos": None,
+    "live_pos": None, "data_warning": "",
     "order_logs": list(),
     "last_update": "Paste Dhan Token & Click Connect",
     "ce_ltp": 0.0, "pe_ltp": 0.0, "ce_open": 0.0, "pe_open": 0.0, "ce_ltp_colour": "red", "pe_ltp_colour": "red",
     "ui_config": {"show_dex": False, "show_dom": False, "show_smi": False, "show_cpr": False},
+    # Simple-rule % config (Ramesh 31 Dec): configurable in UI, defaults
+    # target 10%, range-bound/2nd+ trade 5%, percent SL 8% (swing preferred).
+    "simple_config": {"target_pct": 10.0, "target_pct_small": 5.0, "sl_pct": 8.0},
     "cpr_prev": {"high": 0.0, "low": 0.0, "close": 0.0},
     "chart": list(),
     "pnl": {
@@ -117,7 +120,7 @@ state = {
         # Phase 3 (additive): DEX volume profile + DOM approx.
         "dex": {"ce": list(), "pe": list(), "ce_poc": 0.0, "pe_poc": 0.0,
                 "ce_total_vol": 0, "pe_total_vol": 0, "net": 0},
-        "direction": "WAIT", "msv": {"label": "NEUTRAL", "rows": list(), "ce_score": 0.0, "pe_score": 0.0, "note": "approx"},
+        "direction": "WAIT", "simple_rule": {"label":"WAIT","strong_dir":0,"range_bound":False,"target_pct_next":10.0,"ce":{},"pe":{}}, "data_quality": {"parity_residual":0.0,"warning":""}, "msv": {"label": "NEUTRAL", "rows": list(), "ce_score": 0.0, "pe_score": 0.0, "note": "approx"},
         "str_zero": {"value": 0.0, "label": "WAIT", "raw_label": "WAIT", "series": list()},
         "poc_history": list(),
         "dom": {"label": "DOM (approx, 15m candle volume split)",
@@ -346,7 +349,7 @@ def _tick_update(context_key, leg, px, cum_vol, ltq, hm):
     st["total"] += delta * weight; st["raw_total"] += delta; st["ticks"] += 1
     # POC with 15% hysteresis
     challenger = max(st["bins"], key=st["bins"].get)
-    if st["poc"] == 0.0 or challenger == st["poc"] or st["bins"][challenger] > st["bins"].get(st["poc"],0.0)*1.15:
+    if st["poc"] == 0.0 or challenger == st["poc"] or st["bins"][challenger] > st["bins"].get(st["poc"],0.0)*1.35:
         st["poc"] = challenger
     # Tick CVD (tick rule, zero-tick carry)
     if st["last_px"] and px > st["last_px"]: direction = 1
@@ -378,10 +381,14 @@ def _tick_ready(tick_leg, candle_total):
     """Tick POC trusted only if it captured a meaningful share of session
     volume (started early / running long). Midday restart -> candle POC."""
     if not tick_leg or tick_leg.get("poc",0) <= 0: return False
-    if tick_leg.get("ticks",0) < 30: return False
+    # 31 Dec bug: sampled quote profile became "ready" at only 15% of
+    # session volume and shifted CE POC 177.5 -> 163 (OptionStar 176.80;
+    # candle POC was correct). Tick override only when it captured most
+    # of the session; otherwise candle hybrid POC is primary.
+    if tick_leg.get("ticks",0) < 300: return False
     if candle_total and candle_total > 0:
-        return tick_leg.get("raw_total",0) >= 0.15 * candle_total
-    return tick_leg.get("raw_total",0) >= 20000
+        return tick_leg.get("raw_total",0) >= 0.60 * candle_total
+    return tick_leg.get("raw_total",0) >= 200000
 
 
 def compute_straddle(bars):
@@ -463,7 +470,7 @@ def compute_straddle(bars):
             "slope_pct_5": round(slope_pct, 3)}
 
 
-def _leg_checks(bars, leg):
+def _leg_checks(bars, leg, poc_override=0.0):
     """Five deterministic green/red checks for one leg (OptionStar-dot style).
 
     Checks: 1) price > session VWAP   2) TrendScalper > 0
@@ -476,6 +483,7 @@ def _leg_checks(bars, leg):
         names = ["price>VWAP", "TS>0", "TS rising", "slope 5m up", "price>POC"]
         return ([{"name": n, "green": False} for n in names], 0, 0.0, 0.0, 0.0)
     vwap, poc = _leg_vwap_poc(bars, leg)
+    if poc_override and poc_override > 0: poc = float(poc_override)
     price = float(bars[-1].get(ck, 0.0) or 0.0)
     ts_now = float(bars[-1].get(tk, 0.0) or 0.0)
     ts_ref = float(bars[-1 - min(3, len(bars) - 1)].get(tk, 0.0) or 0.0)
@@ -491,7 +499,7 @@ def _leg_checks(bars, leg):
     return checks, sum(1 for c in checks if c["green"]), ts_now, price, vwap
 
 
-def compute_multitrend(bars, strike_map=None, selected_strike=0, step=50, spot=0.0):
+def compute_multitrend(bars, strike_map=None, selected_strike=0, step=50, spot=0.0, poc_map=None):
     """MultiTrend label + CE/PE green-red dot counts (approximation).
 
     Selected-strike legs get the 5 checks in _leg_checks (counts like
@@ -504,8 +512,8 @@ def compute_multitrend(bars, strike_map=None, selected_strike=0, step=50, spot=0
     Score = (ce_green - pe_green) + (ce_ts - pe_ts)/50 + neighbour votes.
     Label: BULLISH if score >= 1.5, BEARISH if score <= -1.5, else NEUTRAL.
     """
-    ce_checks, ce_green, ce_ts, _ce_px, _ce_vw = _leg_checks(bars, "ce")
-    pe_checks, pe_green, pe_ts, _pe_px, _pe_vw = _leg_checks(bars, "pe")
+    ce_checks, ce_green, ce_ts, _ce_px, _ce_vw = _leg_checks(bars, "ce", (poc_map or {}).get("ce",0))
+    pe_checks, pe_green, pe_ts, _pe_px, _pe_vw = _leg_checks(bars, "pe", (poc_map or {}).get("pe",0))
     strike_rows = list()
     neighbour_vote = 0.0
     if strike_map and selected_strike and step:
@@ -1104,7 +1112,7 @@ def compute_str_zero(bars):
     label="BULLISH" if value>0.5 else ("BEARISH" if value<-0.5 else "WAIT")
     return {"value":value,"label":label,"raw_label":label,"series":series[-30:]}
 
-def compute_msv(bars, strike_map, selected_strike, step, spot, multitrend):
+def compute_msv(bars, strike_map, selected_strike, step, spot, multitrend, poc_map=None):
     """Market Trend from MSV strike table Sellers SL colour/value (approx).
 
     Exact OptionStar Sellers SL formula is unknown and neighbour strikes
@@ -1124,6 +1132,8 @@ def compute_msv(bars, strike_map, selected_strike, step, spot, multitrend):
                 "ce_score":0.0,"pe_score":0.0,"rows":rows,
                 "note":"MSV approx: Sellers SL = POC/VWAP anchor scaled to neighbours"}
     ce_vwap,ce_poc=_leg_vwap_poc(bars,"ce"); pe_vwap,pe_poc=_leg_vwap_poc(bars,"pe")
+    if poc_map:
+        ce_poc=float(poc_map.get("ce") or ce_poc); pe_poc=float(poc_map.get("pe") or pe_poc)
     ce_anchor=(ce_poc+ce_vwap)/2.0 if ce_poc and ce_vwap else (ce_poc or ce_vwap)
     pe_anchor=(pe_poc+pe_vwap)/2.0 if pe_poc and pe_vwap else (pe_poc or pe_vwap)
     ce_sel=float(bars[-1].get("cc",0) or 0); pe_sel=float(bars[-1].get("pc",0) or 0)
@@ -1169,8 +1179,9 @@ def compute_msv(bars, strike_map, selected_strike, step, spot, multitrend):
 _confirm={"key":"","multi":{"label":"WAIT","pending":"","count":0,"minute":"","init":False},
           "market":{"label":"NEUTRAL","pending":"","count":0,"minute":"","init":False}}
 _poc_history=list()
-def _confirmed(kind, raw_label, minute, key):
-    """Flip confirmed label only after 3 consecutive minutes of same raw."""
+def _confirmed(kind, raw_label, minute, key, force=False):
+    """Flip after 2 consecutive minutes (was 3: 31 Dec label lag vs
+    OptionStar), or immediately when force=True (very strong raw)."""
     if _confirm["key"]!=key:
         _confirm["key"]=key
         _confirm["multi"]={"label":"WAIT","pending":"","count":0,"minute":"","init":False}
@@ -1183,11 +1194,13 @@ def _confirmed(kind, raw_label, minute, key):
     if not c.get("init"):
         c["init"]=True; c["label"]=raw_label; c["pending"]=""; c["count"]=0
         return c["label"],c["pending"],c["count"]
-    if raw_label==c["label"]:
+    if force and raw_label!=c["label"]:
+        c["label"]=raw_label; c["pending"]=""; c["count"]=0
+    elif raw_label==c["label"]:
         c["pending"]=""; c["count"]=0
     elif raw_label==c["pending"]:
         c["count"]+=1
-        if c["count"]>=3:
+        if c["count"]>=2:
             c["label"]=raw_label; c["pending"]=""; c["count"]=0
     else:
         # first observation of a session adopts immediately (no prior label to protect)
@@ -1392,9 +1405,137 @@ def _fetch_prev_day_ohlc(api, idx, cfg):
         pass
     return None
 
+
+# --- Ramesh SIMPLE RULE (31 Dec): observe only 4 charts -------------------
+# 1) Price chart: chosen leg price crossed above other leg (cross state,
+#    fresh cross or held). POC/VWAP shown, not entry gate (31 Dec:
+#    session VWAP/POC blocked Sensex PE rise till 286).
+# 2) TS chart: TS > 0 is PRIORITY (no entry if TS<=0, whatever STR/
+#    price/Gamma say) and TS above other leg. Continue dot (TS>0
+#    streak >=3) is OPTIONAL confirmation only, NOT required (31 Dec).
+# 3) STR chart: STR leg > 0. Our STR is signed oscillator (CE-PE):
+#    ce_str = str_zero, pe_str = -str_zero (approx, not OptionStar exact).
+# 4) GammaScalper: gamma leg > 0 to enter; EXIT when gamma changes
+#    against held leg for 2 confirmed bars. Gamma approx = smoothed
+#    TS-dominance oscillator clamped +/-15 (OptionStar formula unknown).
+# Target % configurable (default 10%; range-bound or 2nd+ trade
+# default 5%). SL % configurable (default 8%): swing-low preferred
+# if sensibly below entry, else entry x (1 - sl_pct/100).
+def _simple_cfg(cfg=None):
+    """Sanitised simple-rule % config; defaults 10 / 5 / 8."""
+    src = cfg if isinstance(cfg, dict) else state.get("simple_config", {})
+    def _pct(key, default, lo, hi):
+        try: v = float(src.get(key, default))
+        except Exception: v = default
+        if v != v or v in (float("inf"), float("-inf")): v = default
+        return round(max(lo, min(hi, v)), 2)
+    return {"target_pct": _pct("target_pct", 10.0, 0.5, 50.0),
+            "target_pct_small": _pct("target_pct_small", 5.0, 0.5, 50.0),
+            "sl_pct": _pct("sl_pct", 8.0, 0.5, 30.0)}
+def _simple_series(bars):
+    bars=[b for b in (bars or []) if float(b.get("cc",0) or 0)>0 and float(b.get("pc",0) or 0)>0]
+    if not bars: return []
+    str_series=compute_str_zero(bars)["series"]
+    # compute_str_zero series may be shorter if bars filtered differently; align tail
+    str_vals=[x["value"] for x in str_series]
+    if len(str_vals)<len(bars): str_vals=[0.0]*(len(bars)-len(str_vals))+str_vals
+    out=[]; sum_ce_pv=sum_ce_v=sum_pe_pv=sum_pe_v=0.0; ce_sm=pe_sm=0.0; alpha=2.0/5.0
+    ce_bins={}; pe_bins={}; ce_poc=pe_poc=0.0; gamma_ema=None
+    ce_streak=pe_streak=0; ce_cross_age=999; pe_cross_age=999; crosses=[]; str_ema=None
+    for i,b in enumerate(bars):
+        cc,pc=float(b["cc"]),float(b["pc"]); co,po=float(b.get("co",cc) or cc),float(b.get("po",pc) or pc)
+        ch,cl=float(b.get("ch",cc) or cc),float(b.get("cl",cc) or cc)
+        ph,pl=float(b.get("ph",pc) or pc),float(b.get("pl",pc) or pc)
+        cv=max(float(b.get("cv",1) or 1),1.0); pv=max(float(b.get("pv",1) or 1),1.0)
+        sum_ce_pv+=((ch+cl+cc)/3.0)*cv; sum_ce_v+=cv; ce_vw=sum_ce_pv/sum_ce_v
+        sum_pe_pv+=((ph+pl+pc)/3.0)*pv; sum_pe_v+=pv; pe_vw=sum_pe_pv/sum_pe_v
+        # TS = recent momentum (5-bar %) + 0.3 x VWAP distance.
+        # Session-VWAP-only TS entered Sensex PE at 294 (31 Dec test);
+        # OptionStar TS dots turn >0 on the rise from ~248.
+        _ref=bars[max(0,i-5)]
+        ce_mom=(cc/float(_ref["cc"])-1)*100.0 if float(_ref["cc"]) else 0.0
+        pe_mom=(pc/float(_ref["pc"])-1)*100.0 if float(_ref["pc"]) else 0.0
+        ce_pct=ce_mom+0.3*(((cc-ce_vw)/ce_vw*100.0) if ce_vw else 0.0)
+        pe_pct=pe_mom+0.3*(((pc-pe_vw)/pe_vw*100.0) if pe_vw else 0.0)
+        ce_sm=ce_pct if i==0 else alpha*ce_pct+(1-alpha)*ce_sm
+        pe_sm=pe_pct if i==0 else alpha*pe_pct+(1-alpha)*pe_sm
+        ce_ts=100.0*math.tanh(ce_sm*0.25); pe_ts=100.0*math.tanh(pe_sm*0.25)
+        # developing POC (hybrid bins + hysteresis), incremental
+        for leg,bins in (("ce",ce_bins),("pe",pe_bins)):
+            contrib,_v=_bar_profile_bins(b,leg)
+            for px,v in contrib.items(): bins[px]=bins.get(px,0.0)+v
+        if ce_bins:
+            ch_bin=max(ce_bins,key=ce_bins.get)
+            if ce_poc==0 or ch_bin==ce_poc or ce_bins[ch_bin]>ce_bins.get(ce_poc,0)*1.15: ce_poc=ch_bin
+        if pe_bins:
+            ch_bin=max(pe_bins,key=pe_bins.get)
+            if pe_poc==0 or ch_bin==pe_poc or pe_bins[ch_bin]>pe_bins.get(pe_poc,0)*1.15: pe_poc=ch_bin
+        ce_streak=ce_streak+1 if ce_ts>0 else 0
+        pe_streak=pe_streak+1 if pe_ts>0 else 0
+        prev=bars[i-1] if i else b
+        if i and float(prev["cc"])<=float(prev["pc"]) and cc>pc: ce_cross_age=0; crosses.append(i)
+        else: ce_cross_age+=1
+        if i and float(prev["pc"])<=float(prev["cc"]) and pc>cc: pe_cross_age=0; crosses.append(i)
+        else: pe_cross_age+=1
+        gamma_raw=max(-15.0,min(15.0,(ce_ts-pe_ts)/5.0))
+        gamma_ema=gamma_raw if gamma_ema is None else 0.5*gamma_raw+0.5*gamma_ema
+        _str_raw=(ce_mom-pe_mom)+0.3*((((cc-ce_vw)/ce_vw*100.0) if ce_vw else 0.0)-(((pc-pe_vw)/pe_vw*100.0) if pe_vw else 0.0))
+        str_ema=_str_raw if str_ema is None else 0.35*_str_raw+0.65*str_ema
+        str_v=str_ema
+        recent_crosses=sum(1 for x in crosses if i-x<30)
+        range_bound=bool(abs(str_v)<2.0 or recent_crosses>=3)
+        # TS>0 priority gate; streak>=3 (continue dot) optional, shown only.
+        ce_strong=bool(str_v>0 and ce_ts>0 and ce_ts>pe_ts and cc>pc and gamma_ema>0 and cc>=co)
+        pe_strong=bool(str_v<0 and pe_ts>0 and pe_ts>ce_ts and pc>cc and gamma_ema<0 and pc>=po)
+        # both cannot be strong (price/gamma opposite); keep stronger TS if data glitch
+        if ce_strong and pe_strong:
+            if ce_ts>=pe_ts: pe_strong=False
+            else: ce_strong=False
+        out.append({"t":str(b.get("t","")),"ce_ts":round(ce_ts,2),"pe_ts":round(pe_ts,2),
+            "ce_str":round(str_v,3),"pe_str":round(-str_v,3),"str_zero":round(str_v,3),
+            "gamma_ce":round(gamma_ema,3),"gamma_pe":round(-gamma_ema,3),
+            "ce_ts_streak":ce_streak,"pe_ts_streak":pe_streak,
+            "ce_cross_age":ce_cross_age,"pe_cross_age":pe_cross_age,
+            "ce_poc":round(ce_poc,2),"pe_poc":round(pe_poc,2),
+            "ce_vwap":round(ce_vw,2),"pe_vwap":round(pe_vw,2),
+            "range_bound":range_bound,"recent_crosses":recent_crosses,
+            "ce_strong":ce_strong,"pe_strong":pe_strong,
+            "strong_dir":1 if ce_strong else (-1 if pe_strong else 0)})
+    return out
+
+def compute_simple_rule(bars, trades_today=0, cfg=None):
+    cfg=_simple_cfg(cfg)
+    series=_simple_series(bars)
+    if not series:
+        return {"label":"WAIT","strong_dir":0,"range_bound":False,"target_pct_next":cfg["target_pct"],"config":cfg,"ts_priority":True,"dot_optional":True,"ce":{},"pe":{},"series":[]}
+    last=series[-1]; b=bars[-1]
+    target_pct=cfg["target_pct_small"] if (last["range_bound"] or int(trades_today or 0)>=1) else cfg["target_pct"]
+    label="STRONG CE BUY" if last["strong_dir"]==1 else ("STRONG PE BUY" if last["strong_dir"]==-1 else "WAIT")
+    return {"label":label,"strong_dir":last["strong_dir"],"range_bound":last["range_bound"],
+        "target_pct_next":target_pct,"recent_crosses":last["recent_crosses"],"config":cfg,
+        "ts_priority":True,"dot_optional":True,
+        "ce":{"price":round(float(b["cc"]),2),"str":last["ce_str"],"ts":last["ce_ts"],"ts_streak":last["ce_ts_streak"],"dot_continue":last["ce_ts_streak"]>=3,"gamma":last["gamma_ce"],"poc":last["ce_poc"],"vwap":last["ce_vwap"],"price_cross":bool(float(b["cc"])>float(b["pc"])),"strong":last["ce_strong"]},
+        "pe":{"price":round(float(b["pc"]),2),"str":last["pe_str"],"ts":last["pe_ts"],"ts_streak":last["pe_ts_streak"],"dot_continue":last["pe_ts_streak"]>=3,"gamma":last["gamma_pe"],"poc":last["pe_poc"],"vwap":last["pe_vwap"],"price_cross":bool(float(b["pc"])>float(b["cc"])),"strong":last["pe_strong"]},
+        "series":series[-60:],
+        "rule":f"TS>0 priority (dot continue optional) + STR>0 + price cross + Gamma>0 = STRONG BUY; Gamma change exit; Target {cfg['target_pct']:g}% (range/2nd {cfg['target_pct_small']:g}%); SL swing/{cfg['sl_pct']:g}%"}
+
+def _simple_sl(entry_px, lows, sl_pct=8.0):
+    """Swing-low SL preferred if sensibly below entry, else sl_pct% SL.
+    Swing accepted when its distance is 0.4x..1x+2pts of sl_pct
+    (default 8% -> ~3.2-10% below entry, as before)."""
+    if entry_px<=0: return 0.0,"initial"
+    try: sl_pct=max(0.5,min(30.0,float(sl_pct)))
+    except Exception: sl_pct=8.0
+    recent=[float(x) for x in (lows or [])[-7:] if float(x or 0)>0]
+    if recent:
+        swing=min(recent); cand=round(swing-max(2.0,swing*0.01),2)
+        if entry_px*(1-(sl_pct+2.0)/100.0) <= cand <= entry_px*(1-max(1.0,sl_pct*0.4)/100.0):
+            return cand,"swing"
+    return round(entry_px*(1-sl_pct/100.0),2),f"percent_{sl_pct:g}"
+
 def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
                    zone_res=0.0, zone_sup=0.0, context_key="", tick_profile=None,
-                   smi_enabled=True, cpr=None):
+                   smi_enabled=True, cpr=None, simple_cfg=None):
     """Bundle indicators: MSV Market Trend, STR-zero MultiTrend, Power
     delta, POC history, DEX/DOM. Trend labels are 3-minute confirmed;
     raw labels + pending counts are exposed for transparency."""
@@ -1402,22 +1543,9 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
     minute=str(bars[-1].get("t","")) if bars else ""
     key=context_key or str(selected_strike)
     straddle = compute_straddle(bars)
-    dots = compute_multitrend(bars, strike_map, selected_strike, step, spot)
-    str_zero = compute_str_zero(bars)
-    msv = compute_msv(bars, strike_map, selected_strike, step, spot, dots)
-    multi_label,multi_pending,multi_count=_confirmed("multi",str_zero["raw_label"],minute,key)
-    market_label,market_pending,market_count=_confirmed("market",msv["raw_label"],minute,key)
-    multitrend=dict(dots); multitrend.update({"label":multi_label,"raw_label":str_zero["raw_label"],
-        "pending_label":multi_pending,"pending_count":multi_count,"str_zero":str_zero["value"]})
-    str_zero["label"]=multi_label
-    market={"label":market_label,"raw_label":msv["raw_label"],"pending_label":market_pending,
-            "pending_count":market_count,"confidence_pct":msv["confidence_pct"],
-            "net_vote":round(msv["ce_score"]-msv["pe_score"],3),
-            "votes":[{"name":"MSV CE score","vote":msv["ce_score"],"detail":msv["note"]},
-                     {"name":"MSV PE score","vote":-msv["pe_score"],"detail":"Sellers SL colour/value aggregate"}]}
+    # POC first so dots/MSV/display all use SAME POC (31 Dec dot mismatch)
     ce_vwap, ce_poc = _leg_vwap_poc(bars, "ce")
     pe_vwap, pe_poc = _leg_vwap_poc(bars, "pe")
-    # Tick POC override when tick profile captured enough session volume
     _candle_tot = {"ce": sum(float(b.get("cv",0) or 0) for b in bars),
                    "pe": sum(float(b.get("pv",0) or 0) for b in bars)}
     _tick_ready_map = {}
@@ -1427,11 +1555,24 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
             _tick_ready_map[_leg] = _tick_ready(tick_profile.get(_leg), _candle_tot[_leg])
         if _tick_ready_map.get("ce"): ce_poc = tick_profile["ce"]["poc"]; poc_method["ce"]="tick"
         if _tick_ready_map.get("pe"): pe_poc = tick_profile["pe"]["poc"]; poc_method["pe"]="tick"
+    _poc_map={"ce":ce_poc,"pe":pe_poc}
+    dots = compute_multitrend(bars, strike_map, selected_strike, step, spot, poc_map=_poc_map)
+    str_zero = compute_str_zero(bars)
+    msv = compute_msv(bars, strike_map, selected_strike, step, spot, dots, poc_map=_poc_map)
+    multi_label,multi_pending,multi_count=_confirmed("multi",str_zero["raw_label"],minute,key,force=abs(str_zero["value"])>=20)
+    market_label,market_pending,market_count=_confirmed("market",msv["raw_label"],minute,key,force=abs(msv["ce_score"]-msv["pe_score"])>=1.0)
+    multitrend=dict(dots); multitrend.update({"label":multi_label,"raw_label":str_zero["raw_label"],
+        "pending_label":multi_pending,"pending_count":multi_count,"str_zero":str_zero["value"]})
+    str_zero["label"]=multi_label
+    market={"label":market_label,"raw_label":msv["raw_label"],"pending_label":market_pending,
+            "pending_count":market_count,"confidence_pct":msv["confidence_pct"],
+            "net_vote":round(msv["ce_score"]-msv["pe_score"],3),
+            "votes":[{"name":"MSV CE score","vote":msv["ce_score"],"detail":msv["note"]},
+                     {"name":"MSV PE score","vote":-msv["pe_score"],"detail":"Sellers SL colour/value aggregate"}]}
     _ce_open=float(bars[0].get("co",0) or 0) if bars else 0.0
     _pe_open=float(bars[0].get("po",0) or 0) if bars else 0.0
     _ce_last=float(bars[-1].get("cc",0) or 0) if bars else 0.0
     _pe_last=float(bars[-1].get("pc",0) or 0) if bars else 0.0
-    # Ramesh colour rule: opening price > LTP = GREEN (▼), else RED (▲)
     legs = {"ce_last": round(_ce_last,2), "pe_last": round(_pe_last,2),
             "ce_open": round(_ce_open,2), "pe_open": round(_pe_open,2),
             "ce_ltp_colour": "green" if _ce_open>_ce_last else "red",
@@ -1459,10 +1600,9 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
             else: _poc_history.append(row)
             del _poc_history[:-10]
     power["history"]=list(reversed(_power_history))
+    # OptionStar mixed = WAIT/VOLATILE: direction only when both agree
     if multi_label=="BULLISH" and market_label=="BULLISH": direction="CALL"
     elif multi_label=="BEARISH" and market_label=="BEARISH": direction="PUT"
-    elif multi_label=="BULLISH" or market_label=="BULLISH": direction="CALL?"
-    elif multi_label=="BEARISH" or market_label=="BEARISH": direction="PUT?"
     else: direction="WAIT"
     strike_table=msv["rows"] or compute_strike_table(bars, strike_map, selected_strike, step, spot, dots)
     _dex = compute_dex(bars)
@@ -1488,7 +1628,12 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
                           "prev_value": _a["prev_value"],
                           "ce": tick_profile["ce"].get("alert"),
                           "pe": tick_profile["pe"].get("alert")}
-    return {"direction":direction,"straddle":straddle,"multitrend":multitrend,
+    _simple=compute_simple_rule(bars, cfg=simple_cfg)
+    _parity=round((_ce_last-_pe_last)-(float(spot or 0)-float(selected_strike or 0)),2) if spot and selected_strike else 0.0
+    _dq_warn=""
+    if spot and selected_strike and abs(_parity)>max(20.0,0.08*max(_ce_last+_pe_last,1)):
+        _dq_warn=f"PRICE CHECK: parity residual {_parity:+.1f} (CE-PE vs spot-strike) - verify strike/expiry/time vs OptionStar"
+    return {"direction":direction,"simple_rule":_simple,"data_quality":{"parity_residual":_parity,"warning":_dq_warn},"straddle":straddle,"multitrend":multitrend,
             "market_trend":market,"msv":msv,"str_zero":str_zero,
             "poc_history":list(reversed(_poc_history)),
             "ce_last":legs["ce_last"],"pe_last":legs["pe_last"],
@@ -1562,351 +1707,157 @@ def swing_trail_sl(lows, entry_idx=0, entry_px=0.0, peak_px=0.0, step_trail_px=0
     return swing_low, swing_sl
 
 def evaluate_priority_signals(bars, is_sensex, lot_qty):
+    """Ramesh SIMPLE RULE only (31 Dec). Paper replay; live follows sig.
+
+    Entry (confirmed bar, transition into strong, cooldown 5 bars):
+      TS leg >0 PRIORITY (continue dot/streak optional, not required)
+      + STR leg >0 + price crossed above other leg + Gamma leg >0.
+    Exit: target cfg% (default 10%; range/2nd default 5%), swing/SL cfg%,
+      Gamma change against held leg 2 confirmed bars, or 15:15 EOD.
+    Risk: max 3, stop 2 consecutive losses, -2500. One position.
+    Old ORB/SMI/VWAP-break entries/exits removed from trade logic.
+    """
     if not bars:
         return state["sig"], state["pnl"]
-
-    scalp_mode = bool(state["scalp_on"])
-    user_scalp = max(1.0, float(state["scalp_pts"] or 10.0))
-    orb_hr     = max(9, min(15, int(state.get("orb_hr", 9) or 9)))
-    orb_min    = max(0, min(59, int(state.get("orb_min", 15) if state.get("orb_min") is not None else 15)))
-    orb_per    = max(1, min(120, int(state.get("orb_period", 5) or 5)))
-    orb_start_m = orb_hr * 60 + orb_min
-    orb_end_m   = orb_start_m + orb_per
-
-    max_sl_cap = 42.0 if is_sensex else 15.0
-    min_sl_buf = 12.0 if is_sensex else 6.0
-
-    st_hm = state.get("start_hm", "09:15")
-    st_mins = (int(st_hm[:2]) * 60 + int(st_hm[3:5])) if len(st_hm) == 5 else 0
-
-    sum_ce_pv = sum_ce_v = sum_pe_pv = sum_pe_v = 0.0
-    ce_vol_bins, pe_vol_bins = dict(), dict()
-    ce_sm = pe_sm = 0.0
-    alpha = 2.0 / 5.0
-
-    ce_orb_hi = ce_orb_lo = pe_orb_hi = pe_orb_lo = 0.0
-    ce_orb_rng = pe_orb_rng = user_scalp
-    ce_c_h, pe_c_h, ce_l_h, pe_l_h, ce_ts_h, pe_ts_h = list(), list(), list(), list(), list(), list()
-
-    active_dir = 0
-    trades_cnt = 0
-    last_act = -100
-    is_strong = False
-    entry_px = peak_px = sl_px = init_sl_px = 0.0
-    entry_idx = -1; swing_low_px = 0.0; swing_sl_px = 0.0; step_trail_px = 0.0; sl_source = "initial"; last_exit_reason = ""
-    entry_t = "--:--"
-    side = ""
-    pills = list()
-    markers = list()
-    closed_trades = list()
-    # SMI strong-buy + hold (Ramesh 30 Dec): per-bar SMI + cumulative
-    # Power sentiment, replayed deterministically like other signals.
-    _smi_on = bool(state.get("ui_config",{}).get("show_smi", False))
-    smi_series = compute_smi_series(bars) if _smi_on else [{"diamond_dir":0,"bias_ema":0.0,"call_share":50.0,"put_share":50.0} for _ in bars]
-    _pow_ce_s = _signed_delta_series(bars, "ce")
-    _pow_pe_s = _signed_delta_series(bars, "pe")
-    smi_hold = False; smi_strong_i = 0
-    last_idx = len(bars) - 1
-    win_key = f"{state.get('selected_exp', '')}:{orb_hr}:{orb_min}:{orb_per}"
-    today_iso = datetime.now(IST).strftime("%Y-%m-%d")
-
-    for i, b in enumerate(bars):
-        ts = b["t"]
-        hr, mn = int(ts[:2]), int(ts[3:5])
-        mins = hr * 60 + mn
-        in_orb = orb_start_m <= mins < orb_end_m
-        orb_ok = mins >= orb_end_m
-        sess_ok = (9 * 60 + 20) <= mins <= (15 * 60 + 14)
-        eod_exit = mins >= (15 * 60 + 15)
-        is_confirmed = (i < last_idx)
-
-        co, ch, cl, cc, cv = b["co"], b["ch"], b["cl"], b["cc"], max(b["cv"], 1.0)
-        po, ph, pl, pc, pv = b["po"], b["ph"], b["pl"], b["pc"], max(b["pv"], 1.0)
-
-        c_bin = round(cc * 2.0) / 2.0
-        p_bin = round(pc * 2.0) / 2.0
-        ce_vol_bins[c_bin] = ce_vol_bins.get(c_bin, 0.0) + cv
-        pe_vol_bins[p_bin] = pe_vol_bins.get(p_bin, 0.0) + pv
-        ce_poc = max(ce_vol_bins, key=ce_vol_bins.get)
-        pe_poc = max(pe_vol_bins, key=pe_vol_bins.get)
-
-        if in_orb:
-            ce_orb_hi = ch if ce_orb_hi == 0 else max(ce_orb_hi, ch)
-            ce_orb_lo = cl if ce_orb_lo == 0 else min(ce_orb_lo, cl)
-            pe_orb_hi = ph if pe_orb_hi == 0 else max(pe_orb_hi, ph)
-            pe_orb_lo = pl if pe_orb_lo == 0 else min(pe_orb_lo, pl)
-
-        lo = state.get("live_orb", dict())
-        use_ce_hi, use_ce_lo = ce_orb_hi, ce_orb_lo
-        use_pe_hi, use_pe_lo = pe_orb_hi, pe_orb_lo
-        if lo.get("date") == today_iso and lo.get("strike") == state.get("selected_strike") and lo.get("win_key") == win_key:
-            if lo.get("ce_hi", 0) > 0 and use_ce_hi > 0:
-                use_ce_hi = max(use_ce_hi, lo["ce_hi"]); use_ce_lo = min(use_ce_lo, lo["ce_lo"])
-            if lo.get("pe_hi", 0) > 0 and use_pe_hi > 0:
-                use_pe_hi = max(use_pe_hi, lo["pe_hi"]); use_pe_lo = min(use_pe_lo, lo["pe_lo"])
-
-        ce_mid = round((use_ce_hi + use_ce_lo) / 2.0, 2) if use_ce_hi > 0 else 0.0
-        pe_mid = round((use_pe_hi + use_pe_lo) / 2.0, 2) if use_pe_hi > 0 else 0.0
-        ce_orb_rng = round(max(use_ce_hi - use_ce_lo, user_scalp), 2) if use_ce_hi > 0 else user_scalp
-        pe_orb_rng = round(max(use_pe_hi - use_pe_lo, user_scalp), 2) if use_pe_hi > 0 else user_scalp
-
-        sum_ce_pv += ((ch + cl + cc) / 3.0) * cv; sum_ce_v += cv
-        ce_vw = sum_ce_pv / sum_ce_v
-        sum_pe_pv += ((ph + pl + pc) / 3.0) * pv; sum_pe_v += pv
-        pe_vw = sum_pe_pv / sum_pe_v
-
-        ce_pct = ((cc - ce_vw) / ce_vw * 100.0) if ce_vw > 0 else 0.0
-        pe_pct = ((pc - pe_vw) / pe_vw * 100.0) if pe_vw > 0 else 0.0
-        ce_sm = ce_pct if i == 0 else (alpha * ce_pct + (1 - alpha) * ce_sm)
-        pe_sm = pe_pct if i == 0 else (alpha * pe_pct + (1 - alpha) * pe_sm)
-
-        ce_ts = 100.0 * math.tanh(ce_sm * 0.25)
-        pe_ts = 100.0 * math.tanh(pe_sm * 0.25)
-        b["ce_ts"] = round(ce_ts, 2)
-        b["pe_ts"] = round(pe_ts, 2)
-        _smi_recent_dir, _smi_age, _smi_dp = _smi_recent_diamond(smi_series, i)
-        _pow_sent_i = _sentiment(_pow_ce_s[i], _pow_pe_s[i])
-        smi_strong_i = _smi_strong_dir(smi_series[i], _smi_recent_dir, _pow_sent_i,
-                                       cc, ce_poc, ce_vw, pc, pe_poc, pe_vw)
-        smi_fresh_dir = smi_series[i]["diamond_dir"] if (smi_strong_i and _smi_age == 0) else 0
-
-        ce_c_h.append(cc); pe_c_h.append(pc)
+    series=_simple_series(bars)
+    # align series to bars (series filters zero legs; normally same length)
+    if len(series)<len(bars):
+        series=[{"strong_dir":0,"ce_ts":0,"pe_ts":0,"gamma_ce":0,"gamma_pe":0,"range_bound":True,"ce_vwap":0,"pe_vwap":0}]*(len(bars)-len(series))+series
+    st_hm=state.get("start_hm","09:15")
+    st_mins=(int(st_hm[:2])*60+int(st_hm[3:5])) if len(st_hm)==5 else 0
+    active_dir=0; trades_cnt=0; last_exit_idx=-100; last_exit_reason=""
+    _cfg=_simple_cfg()
+    entry_px=peak_px=sl_px=init_sl_px=target_px=0.0; target_pct=_cfg["target_pct"]
+    entry_idx=-1; entry_t="--:--"; side=""; sl_source=""
+    swing_low_px=swing_sl_px=0.0
+    pills=[]; markers=[]; closed=[]
+    ce_l_h=[]; pe_l_h=[]
+    gamma_against=0
+    last_idx=len(bars)-1
+    for i,b in enumerate(bars):
+        ts=str(b["t"]); mins=int(ts[:2])*60+int(ts[3:5])
+        cc,pc=float(b["cc"]),float(b["pc"]); ch,ph=float(b.get("ch",cc) or cc),float(b.get("ph",pc) or pc)
+        cl,pl=float(b.get("cl",cc) or cc),float(b.get("pl",pc) or pc)
         ce_l_h.append(cl); pe_l_h.append(pl)
-        ce_ts_h.append(ce_ts); pe_ts_h.append(pe_ts)
-
-        if i == 0:
-            continue
-
-        # Strong Rising TS Confirmation (> 20.0 & Rising) -> Blocks 10:10 NIFTY CALL & 14:00 SENSEX CALL Flickers
-        ce_dom = (ce_ts - pe_ts >= 35.0) and (ce_ts > 20.0) and (ce_ts >= ce_ts_h[-2]) and (cc > ce_vw * 1.02) and (cc > co)
-        pe_dom = (pe_ts - ce_ts >= 35.0) and (pe_ts > 20.0) and (pe_ts >= pe_ts_h[-2]) and (pc > pe_vw * 1.02) and (pc > po)
-
-        p1_ce = ce_dom and (ce_c_h[-2] <= pe_c_h[-2]) and (cc > pc)
-        p1_pe = pe_dom and (pe_c_h[-2] <= ce_c_h[-2]) and (pc > cc)
-
-        p2_ce = ce_dom and (ce_ts > 35.0) and (ce_ts - ce_ts_h[-2] >= 12.0) and (min(ce_ts_h[max(0, i-8):i]) <= -60.0)
-        p2_pe = pe_dom and (pe_ts > 35.0) and (pe_ts - pe_ts_h[-2] >= 12.0) and (min(pe_ts_h[max(0, i-8):i]) <= -60.0)
-
-        p3_ce = ce_dom and (max(pe_ts_h[max(0, i-8):i]) >= 65.0) and (pe_ts < pe_ts_h[-2] - 10.0)
-        p3_pe = pe_dom and (max(ce_ts_h[max(0, i-8):i]) >= 65.0) and (ce_ts < ce_ts_h[-2] - 10.0)
-
-        ts_zero_ce = (ce_ts_h[-2] <= 5.0) and (ce_ts > 20.0) and (ce_ts - pe_ts >= 35.0) and (cc > ce_vw * 1.02) and (cc > co)
-        ts_zero_pe = (pe_ts_h[-2] <= 5.0) and (pe_ts > 20.0) and (pe_ts - ce_ts >= 35.0) and (pc > pe_vw * 1.02) and (pc > po)
-        p4_ce = ts_zero_ce or (ce_dom and (ce_ts_h[-2] <= pe_ts_h[-2]) and (ce_ts > pe_ts) and (ce_ts > 25.0))
-        p4_pe = ts_zero_pe or (pe_dom and (pe_ts_h[-2] <= ce_ts_h[-2]) and (pe_ts > ce_ts) and (pe_ts > 25.0))
-
-        ce_lvl = orb_ok and ((ce_mid > 0 and (cl <= ce_mid * 1.015 or ce_c_h[-2] <= ce_mid) and cc > ce_mid) or (cl <= ce_poc * 1.015 and cc > ce_poc))
-        pe_lvl = orb_ok and ((pe_mid > 0 and (pl <= pe_mid * 1.015 or pe_c_h[-2] <= pe_mid) and pc > pe_mid) or (pl <= pe_poc * 1.015 and pc > pe_poc))
-        p5_ce = ce_dom and (ce_ts > 35.0) and (ce_ts - ce_ts_h[-2] >= 12.0) and ce_lvl and (i - last_act >= 6)
-        p5_pe = pe_dom and (pe_ts > 35.0) and (pe_ts - pe_ts_h[-2] >= 12.0) and pe_lvl and (i - last_act >= 6)
-
-        _consec_losses = 0
-        for _t in reversed(closed_trades):
-            if _t["pts"] <= 0: _consec_losses += 1
-            else: break
-        _net_rs_so_far = sum(_t["rs"] for _t in closed_trades)
-        _risk_ok = (trades_cnt < min(int(state.get("max_trades",3) or 3),3)
-                    and _consec_losses < 2 and _net_rs_so_far > -2500)
-        if is_confirmed and sess_ok and active_dir == 0 and _risk_ok:
-            ce_prio = "SMI" if smi_fresh_dir == 1 else ("TS-X" if p4_ce else ("PX-X" if p1_ce else ("TS-UP" if p2_ce else ("TS-DN" if p3_ce else ("ORB" if p5_ce else "")))))
-            pe_prio = "SMI" if smi_fresh_dir == -1 else ("TS-X" if p4_pe else ("PX-X" if p1_pe else ("TS-UP" if p2_pe else ("TS-DN" if p3_pe else ("ORB" if p5_pe else "")))))
-
-            if ce_prio:
-                sw_lo = min(ce_l_h[max(0, i - 6):i + 1])
-                vw_flr = round(ce_vw * 0.98, 2)
-                sl_px = round(max(cc - max_sl_cap, min(sw_lo, vw_flr, cc - min_sl_buf)), 2)
-                init_sl_px = sl_px
-                active_dir = 1; trades_cnt += 1; last_act = i; is_strong = bool(p4_ce)
-                entry_px = cc; peak_px = cc; entry_t = ts; side = "CALL"; entry_idx = i; swing_low_px = 0.0; swing_sl_px = 0.0; step_trail_px = 0.0; sl_source = "initial"; smi_hold = (smi_strong_i == 1)
-                r_pts = round(sl_px - cc, 1)
-                if mins >= st_mins:
-                    pills.append({"t": ts, "txt": f"▲ BUY CALL ({ce_prio}) ₹{cc:.2f} | SL ₹{sl_px:.2f} ({r_pts:+.1f}p)", "clr": "#7e22ce" if p4_ce else "#10b981"})
-                markers.append({"idx": i, "px": cc, "lbl": f"▲ CE ({ce_prio})", "clr": "#7e22ce" if p4_ce else "#10b981", "above": False, "entry": cc, "sl": sl_px, "t": ts})
-            elif pe_prio:
-                sw_lo = min(pe_l_h[max(0, i - 6):i + 1])
-                vw_flr = round(pe_vw * 0.98, 2)
-                sl_px = round(max(pc - max_sl_cap, min(sw_lo, vw_flr, pc - min_sl_buf)), 2)
-                init_sl_px = sl_px
-                active_dir = -1; trades_cnt += 1; last_act = i; is_strong = bool(p4_pe)
-                entry_px = pc; peak_px = pc; entry_t = ts; side = "PUT"; entry_idx = i; swing_low_px = 0.0; swing_sl_px = 0.0; step_trail_px = 0.0; sl_source = "initial"; smi_hold = (smi_strong_i == -1)
-                r_pts = round(sl_px - pc, 1)
-                if mins >= st_mins:
-                    pills.append({"t": ts, "txt": f"▼ BUY PUT ({pe_prio}) ₹{pc:.2f} | SL ₹{sl_px:.2f} ({r_pts:+.1f}p)", "clr": "#7e22ce" if p4_pe else "#ef4444"})
-                markers.append({"idx": i, "px": pc, "lbl": f"▼ PE ({pe_prio})", "clr": "#7e22ce" if p4_pe else "#ef4444", "above": False, "entry": pc, "sl": sl_px, "t": ts})
-        if active_dir == 1:
-            peak_px = max(peak_px, ch)
-            bars_held = i - last_act
-            t50  = round(entry_px + ce_orb_rng * 0.50, 2)
-            t100 = round(entry_px + ce_orb_rng * 1.00, 2)
-            t150 = round(entry_px + ce_orb_rng * 1.50, 2)
-            t200 = round(entry_px + ce_orb_rng * 2.00, 2)
-
-            gain_p = peak_px - entry_px
-            if gain_p >= (55.0 if is_sensex else 22.0):
-                sl_px = round(max(sl_px, entry_px + (30.0 if is_sensex else 12.0)), 2)
-            if ce_ts <= 40.0:
-                if peak_px >= t150:
-                    sl_px = round(max(sl_px, t100), 2)
-                elif peak_px >= t100:
-                    sl_px = round(max(sl_px, t50), 2)
-                elif peak_px >= t50:
-                    sl_px = round(max(sl_px, round(entry_px + ce_orb_rng * 0.25, 2)), 2)
-
-            trail_px = profit_trail_sl(entry_px, peak_px); step_trail_px = trail_px
-            # Swing SL is DISPLAY ONLY until live-validated (30 Dec replay
-            # bug: swing low 197.20 -> SL 191.28 exited PUT 109.30 at
-            # 11:43, peak 212.50, while step trail was 170.59 and price
-            # later ran to 366). Never let swing raise the exit SL.
-            swing_low_px, swing_sl_px = swing_trail_sl(ce_l_h, entry_idx, entry_px, peak_px, 0.0)  # display only
-            if trail_px > 0:
-                # Profit trail active: step trail alone governs exit
-                # (overrides ORB locks, swing, VWAP/TS break).
-                sl_px = round(max(init_sl_px, trail_px), 2); sl_source = "step"
-            else:
-                sl_source = "initial"
-            # Step-trail exit needs CLOSE at/below step SL (not wick);
-            # pre-trail initial SL keeps low-touch rule.
-            sl_hit = ((cc <= sl_px) if trail_px > 0 else (cl <= sl_px)) and (bars_held >= 2)
-            # SMI hold: while SMI strong same direction, ignore VWAP/TS
-            # exit. Once hold activated, exit on opposite SMI diamond
-            # or Power flip (initial SL / step trail / EOD always kept).
-            if smi_strong_i == 1: smi_hold = True
-            smi_opp = smi_hold and bars_held >= 2 and smi_series[i]["diamond_dir"] == -1
-            pow_flip = smi_hold and bars_held >= 2 and _pow_sent_i in ("Put Buyers Strong", "Call Sellers Strong")
-            vw_brk = (trail_px <= 0) and (smi_strong_i != 1) and (not scalp_mode) and (bars_held >= 3) and ((cc < ce_vw and ce_ts <= 0) or ts_zero_pe)
-            if eod_exit or sl_hit or smi_opp or pow_flip or vw_brk:
-                ex_px = sl_px if sl_hit else cc
-                hit_lvl = "200%" if peak_px >= t200 else ("150%" if peak_px >= t150 else ("100%" if peak_px >= t100 else ("50%" if peak_px >= t50 else "SL")))
-                exit_reason = "eod_1515" if eod_exit else ("step_trail_close_below" if sl_hit and sl_source == "step" else ("initial_sl_low_touch" if sl_hit else ("smi_opposite_diamond" if smi_opp else ("power_flip" if pow_flip else "vwap_ts_break"))))
-                last_exit_reason = exit_reason
-                ex_tag = "⏰ 3:15 EXIT" if eod_exit else ("🔒 PROFIT TRAIL" if sl_hit and sl_source == "step" else (f"🔒 ORB {hit_lvl} TRAIL" if sl_hit and ex_px > entry_px else ("🛑 SL" if sl_hit else ("◆ SMI OPPOSITE DIAMOND EXIT" if smi_opp else ("⚡ POWER FLIP EXIT" if pow_flip else "✖ VWAP/TS EXIT")))))
-                pts = round(ex_px - entry_px, 2)
-                if mins >= st_mins:
-                    closed_trades.append({"in_t": entry_t, "out_t": ts, "side": "CALL", "sl_px": init_sl_px, "sl_p": round(init_sl_px - entry_px, 1), "in_px": entry_px, "out_px": ex_px, "pts": pts, "rs": round(pts * lot_qty, 0), "tag": ex_tag, "peak": round(peak_px,2), "trail_sl": round(sl_px,2), "locked_pts": round(sl_px-entry_px,2), "locked_rs": round((sl_px-entry_px)*lot_qty,0), "swing_low": swing_low_px, "swing_sl": swing_sl_px, "step_trail_sl": step_trail_px, "sl_source": sl_source, "exit_reason": exit_reason})
-                    pills.append({"t": ts, "txt": f"{ex_tag} @ ₹{ex_px:.2f} ({pts:+.1f})", "clr": "#16a34a" if pts >= 0 else "#dc2626"})
-                markers.append({"idx": i, "px": ex_px, "lbl": f"✖ {pts:+.0f}", "clr": "#eab308", "above": True, "entry": entry_px, "sl": sl_px, "t": ts})
-                active_dir = 0; is_strong = False; last_act = i; smi_hold = False
-
-        elif active_dir == -1:
-            peak_px = max(peak_px, ph)
-            bars_held = i - last_act
-            t50  = round(entry_px + pe_orb_rng * 0.50, 2)
-            t100 = round(entry_px + pe_orb_rng * 1.00, 2)
-            t150 = round(entry_px + pe_orb_rng * 1.50, 2)
-            t200 = round(entry_px + pe_orb_rng * 2.00, 2)
-
-            gain_p = peak_px - entry_px
-            if gain_p >= (55.0 if is_sensex else 22.0):
-                sl_px = round(max(sl_px, entry_px + (30.0 if is_sensex else 12.0)), 2)
-            if pe_ts <= 40.0:
-                if peak_px >= t150:
-                    sl_px = round(max(sl_px, t100), 2)
-                elif peak_px >= t100:
-                    sl_px = round(max(sl_px, t50), 2)
-                elif peak_px >= t50:
-                    sl_px = round(max(sl_px, round(entry_px + pe_orb_rng * 0.25, 2)), 2)
-
-            trail_px = profit_trail_sl(entry_px, peak_px); step_trail_px = trail_px
-            # Swing SL is DISPLAY ONLY until live-validated (30 Dec replay
-            # bug: swing low 197.20 -> SL 191.28 exited PUT 109.30 at
-            # 11:43, peak 212.50, while step trail was 170.59 and price
-            # later ran to 366). Never let swing raise the exit SL.
-            swing_low_px, swing_sl_px = swing_trail_sl(pe_l_h, entry_idx, entry_px, peak_px, 0.0)  # display only
-            if trail_px > 0:
-                # Profit trail active: step trail alone governs exit
-                # (overrides ORB locks, swing, VWAP/TS break).
-                sl_px = round(max(init_sl_px, trail_px), 2); sl_source = "step"
-            else:
-                sl_source = "initial"
-            # Step-trail exit needs CLOSE at/below step SL (not wick);
-            # pre-trail initial SL keeps low-touch rule.
-            sl_hit = ((pc <= sl_px) if trail_px > 0 else (pl <= sl_px)) and (bars_held >= 2)
-            if smi_strong_i == -1: smi_hold = True
-            smi_opp = smi_hold and bars_held >= 2 and smi_series[i]["diamond_dir"] == 1
-            pow_flip = smi_hold and bars_held >= 2 and _pow_sent_i in ("Call Buyers Strong", "Put Sellers Strong")
-            vw_brk = (trail_px <= 0) and (smi_strong_i != -1) and (not scalp_mode) and (bars_held >= 3) and ((pc < pe_vw and pe_ts <= 0) or ts_zero_ce)
-            if eod_exit or sl_hit or smi_opp or pow_flip or vw_brk:
-                ex_px = sl_px if sl_hit else pc
-                hit_lvl = "200%" if peak_px >= t200 else ("150%" if peak_px >= t150 else ("100%" if peak_px >= t100 else ("50%" if peak_px >= t50 else "SL")))
-                exit_reason = "eod_1515" if eod_exit else ("step_trail_close_below" if sl_hit and sl_source == "step" else ("initial_sl_low_touch" if sl_hit else ("smi_opposite_diamond" if smi_opp else ("power_flip" if pow_flip else "vwap_ts_break"))))
-                last_exit_reason = exit_reason
-                ex_tag = "⏰ 3:15 EXIT" if eod_exit else ("🔒 PROFIT TRAIL" if sl_hit and sl_source == "step" else (f"🔒 ORB {hit_lvl} TRAIL" if sl_hit and ex_px > entry_px else ("🛑 SL" if sl_hit else ("◆ SMI OPPOSITE DIAMOND EXIT" if smi_opp else ("⚡ POWER FLIP EXIT" if pow_flip else "✖ VWAP/TS EXIT")))))
-                pts = round(ex_px - entry_px, 2)
-                if mins >= st_mins:
-                    closed_trades.append({"in_t": entry_t, "out_t": ts, "side": "PUT", "sl_px": init_sl_px, "sl_p": round(init_sl_px - entry_px, 1), "in_px": entry_px, "out_px": ex_px, "pts": pts, "rs": round(pts * lot_qty, 0), "tag": ex_tag, "peak": round(peak_px,2), "trail_sl": round(sl_px,2), "locked_pts": round(sl_px-entry_px,2), "locked_rs": round((sl_px-entry_px)*lot_qty,0), "swing_low": swing_low_px, "swing_sl": swing_sl_px, "step_trail_sl": step_trail_px, "sl_source": sl_source, "exit_reason": exit_reason})
-                    pills.append({"t": ts, "txt": f"{ex_tag} @ ₹{ex_px:.2f} ({pts:+.1f})", "clr": "#16a34a" if pts >= 0 else "#dc2626"})
-                markers.append({"idx": i, "px": ex_px, "lbl": f"✖ {pts:+.0f}", "clr": "#eab308", "above": True, "entry": entry_px, "sl": sl_px, "t": ts})
-                active_dir = 0; is_strong = False; last_act = i; smi_hold = False
-
-    last_b = bars[-1]
-    open_pts = 0.0
-    sl_diff_pts = round(sl_px - entry_px, 1) if active_dir != 0 else 0.0
-    active_rng = ce_orb_rng if active_dir == 1 else pe_orb_rng
-    orb_tgts = [round(entry_px + active_rng * m, 2) for m in (0.50, 1.00, 1.50, 2.00)] if active_dir != 0 else list()
-    trail_sl = profit_trail_sl(entry_px, peak_px) if active_dir != 0 else 0.0
-    if active_dir != 0:
-        swing_low_px, swing_sl_px = swing_trail_sl(ce_l_h if active_dir == 1 else pe_l_h, entry_idx, entry_px, peak_px, 0.0)  # display only
-        step_trail_px = trail_sl
-        sl_px = round(max(init_sl_px, trail_sl), 2) if trail_sl > 0 else sl_px
-        sl_source = "step" if trail_sl > 0 else "initial"
+        pt=series[i]
+        b["ce_ts"]=pt["ce_ts"]; b["pe_ts"]=pt["pe_ts"]
+        b["ce_str"]=pt["ce_str"]; b["pe_str"]=pt["pe_str"]
+        b["gamma_ce"]=pt["gamma_ce"]; b["gamma_pe"]=pt["gamma_pe"]
+        confirmed=i<last_idx
+        sess_ok=(9*60+20)<=mins<=(15*60+14)
+        eod=mins>=(15*60+15)
+        # --- exit first (so re-entry same bar impossible) ---
+        if active_dir!=0 and confirmed:
+            held_px=cc if active_dir==1 else pc
+            held_hi=ch if active_dir==1 else ph
+            held_lo=cl if active_dir==1 else pl
+            peak_px=max(peak_px,held_hi)
+            # swing ratchet only above entry (profit lock), close-below exit
+            lows=ce_l_h if active_dir==1 else pe_l_h
+            sw_lo,sw_sl=swing_trail_sl(lows,entry_idx,entry_px,peak_px,0.0)
+            if sw_sl>sl_px:
+                swing_low_px,swing_sl_px=sw_lo,sw_sl; sl_px=sw_sl; sl_source="swing_trail"
+            gamma_held=pt["gamma_ce"] if active_dir==1 else pt["gamma_pe"]
+            gamma_against=gamma_against+1 if gamma_held<0 else 0
+            bars_held=i-entry_idx
+            target_hit=held_hi>=target_px>0
+            sl_hit=(held_lo<=sl_px) if sl_source!="swing_trail" else (held_px<=sl_px)
+            gamma_exit=gamma_against>=2 and bars_held>=2
+            if eod or target_hit or sl_hit or gamma_exit:
+                if target_hit and not sl_hit:
+                    ex_px=target_px; reason=f"target_{target_pct:g}pct"; tag=f"🎯 TARGET {target_pct:g}%"
+                elif sl_hit:
+                    ex_px=sl_px; reason="swing_sl" if sl_source.startswith("swing") else "percent_sl"; tag="🛑 SL"
+                elif gamma_exit:
+                    ex_px=held_px; reason="gamma_change"; tag="⚡ GAMMA CHANGE EXIT"
+                else:
+                    ex_px=held_px; reason="eod_1515"; tag="⏰ 3:15 EXIT"
+                last_exit_reason=reason; pts=round(ex_px-entry_px,2)
+                if mins>=st_mins:
+                    closed.append({"in_t":entry_t,"out_t":ts,"side":side,"sl_px":init_sl_px,
+                        "sl_p":round(init_sl_px-entry_px,1),"in_px":entry_px,"out_px":round(ex_px,2),
+                        "pts":pts,"rs":round(pts*lot_qty,0),"tag":tag,"peak":round(peak_px,2),
+                        "trail_sl":round(sl_px,2),"locked_pts":round(sl_px-entry_px,2),
+                        "locked_rs":round((sl_px-entry_px)*lot_qty,0),
+                        "swing_low":swing_low_px,"swing_sl":swing_sl_px,"step_trail_sl":0.0,
+                        "sl_source":sl_source,"exit_reason":reason,
+                        "target_px":round(target_px,2),"target_pct":target_pct})
+                    pills.append({"t":ts,"txt":f"{tag} @ ₹{ex_px:.2f} ({pts:+.1f})","clr":"#16a34a" if pts>=0 else "#dc2626"})
+                markers.append({"idx":i,"px":round(ex_px,2),"lbl":f"✖ {pts:+.0f}","clr":"#eab308","above":True,"entry":entry_px,"sl":sl_px,"t":ts})
+                active_dir=0; last_exit_idx=i; gamma_against=0
+                continue
+        # --- entry: transition into strong only ---
+        if active_dir==0 and confirmed and sess_ok and i-last_exit_idx>=5:
+            consec=0
+            for t in reversed(closed):
+                if t["pts"]<=0: consec+=1
+                else: break
+            risk_ok=(trades_cnt<min(int(state.get("max_trades",3) or 3),3) and consec<2
+                     and sum(t["rs"] for t in closed)>-2500)
+            prev_dir=series[i-1]["strong_dir"] if i else 0
+            want=pt["strong_dir"] if pt["strong_dir"]!=prev_dir else 0
+            if risk_ok and want!=0:
+                target_pct=_cfg["target_pct_small"] if (pt["range_bound"] or trades_cnt>=1) else _cfg["target_pct"]
+                if want==1:
+                    entry_px=cc; sl_px,sl_source=_simple_sl(cc,ce_l_h,_cfg["sl_pct"]); side="CALL"
+                else:
+                    entry_px=pc; sl_px,sl_source=_simple_sl(pc,pe_l_h,_cfg["sl_pct"]); side="PUT"
+                if 0<sl_px<entry_px:
+                    init_sl_px=sl_px; target_px=round(entry_px*(1+target_pct/100.0),2)
+                    active_dir=want; trades_cnt+=1; peak_px=entry_px; entry_t=ts; entry_idx=i
+                    swing_low_px=swing_sl_px=0.0; gamma_against=0
+                    lbl="STRONG CE BUY" if want==1 else "STRONG PE BUY"
+                    if mins>=st_mins:
+                        pills.append({"t":ts,"txt":f"▲ {lbl} ₹{entry_px:.2f} | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source})","clr":"#059669" if want==1 else "#dc2626"})
+                    markers.append({"idx":i,"px":entry_px,"lbl":f"▲ {'CE' if want==1 else 'PE'} STRONG","clr":"#059669" if want==1 else "#dc2626","above":False,"entry":entry_px,"sl":sl_px,"t":ts})
+    last_b=bars[-1]; last_pt=series[-1] if series else {}
+    open_pts=round((float(last_b["cc"]) if active_dir==1 else float(last_b["pc"]))-entry_px,2) if active_dir else 0.0
+    if active_dir:
+        peak_px=max(peak_px,float(last_b.get("ch",last_b["cc"]) if active_dir==1 else last_b.get("ph",last_b["pc"])))
+    locked_pts=round(sl_px-entry_px,2) if active_dir else 0.0
+    if active_dir==1:
+        st_txt=f"🔥 STRONG CE BUY @ ₹{entry_px:.2f} ({open_pts:+.1f}p) | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source}) | Gamma exit on change"
+        st_bg="#059669"
+    elif active_dir==-1:
+        st_txt=f"🔥 STRONG PE BUY @ ₹{entry_px:.2f} ({open_pts:+.1f}p) | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source}) | Gamma exit on change"
+        st_bg="#dc2626"
     else:
-        swing_low_px = swing_sl_px = step_trail_px = 0.0; sl_source = ""
-    locked_pts = round(sl_px - entry_px, 2) if active_dir != 0 else 0.0
-    peak_profit_pts = round(peak_px - entry_px, 2) if active_dir != 0 else 0.0
-    next_trail_sl, next_peak = profit_trail_next(entry_px, peak_px) if active_dir != 0 else (0.0, 0.0)
-    trail_txt = (f" | Peak ₹{peak_px:.2f} | Swing SL ₹{swing_sl_px:.2f} (swing low ₹{swing_low_px:.2f}) | Trail SL ₹{sl_px:.2f} | Locked {locked_pts:+.1f}p | SL source: {sl_source}" + (f" | Next 10% step SL ₹{next_trail_sl:.2f} at Peak ₹{next_peak:.2f}" if trail_sl > 0 else f" | 10% trail starts at ₹{entry_px*1.30:.2f} (+30%)")) if active_dir != 0 else ""
-
-    if active_dir == 1:
-        open_pts = round(last_b["cc"] - entry_px, 2)
-        st_txt = f"{'🔥 DBL STRONG ' if is_strong else '✅ '}BUY CALL @ ₹{entry_px:.2f} ({open_pts:+.1f}p) | SL ₹{sl_px:.2f} | ORB Tgts: 50%:{orb_tgts[0]} · 100%:{orb_tgts[1]} · 150%:{orb_tgts[2]} · 200%:{orb_tgts[3]}{trail_txt}"
-        st_bg = "#7e22ce" if is_strong else "#059669"
-    elif active_dir == -1:
-        open_pts = round(last_b["pc"] - entry_px, 2)
-        st_txt = f"{'🔥 DBL STRONG ' if is_strong else '✅ '}BUY PUT @ ₹{entry_px:.2f} ({open_pts:+.1f}p) | SL ₹{sl_px:.2f} | ORB Tgts: 50%:{orb_tgts[0]} · 100%:{orb_tgts[1]} · 150%:{orb_tgts[2]} · 200%:{orb_tgts[3]}{trail_txt}"
-        st_bg = "#7e22ce" if is_strong else "#dc2626"
-    else:
-        mode_lbl = f"ORB TGT 50/100/150/200% · SWING SL · {orb_per}m"
-        st_txt = f"⏸ WAIT [{mode_lbl}] · ({trades_cnt}/{state['max_trades']})"
-        st_bg = "#334155"
-
-    realized_pts = round(sum(t["pts"] for t in closed_trades), 2)
-    net_pts = round(realized_pts + open_pts, 2)
-    hist_rows = list(reversed(closed_trades))
-    if active_dir == 1:
-        hist_rows.insert(0, {"in_t": entry_t, "out_t": "OPEN", "side": "CALL", "sl_px": sl_px, "sl_p": sl_diff_pts, "in_px": entry_px, "out_px": round(last_b["cc"], 2), "pts": open_pts, "rs": round(open_pts * lot_qty, 0), "tag": "🟢 RUNNING", "peak": round(peak_px,2), "trail_sl": round(sl_px,2), "locked_pts": locked_pts, "locked_rs": round(locked_pts*lot_qty,0), "trail_next_step_sl": next_trail_sl, "trail_next_peak": next_peak, "swing_low": swing_low_px, "swing_sl": swing_sl_px, "step_trail_sl": step_trail_px, "sl_source": sl_source, "exit_reason": ""})
-    elif active_dir == -1:
-        hist_rows.insert(0, {"in_t": entry_t, "out_t": "OPEN", "side": "PUT", "sl_px": sl_px, "sl_p": sl_diff_pts, "in_px": entry_px, "out_px": round(last_b["pc"], 2), "pts": open_pts, "rs": round(open_pts * lot_qty, 0), "tag": "🟢 RUNNING", "peak": round(peak_px,2), "trail_sl": round(sl_px,2), "locked_pts": locked_pts, "locked_rs": round(locked_pts*lot_qty,0), "trail_next_step_sl": next_trail_sl, "trail_next_peak": next_peak, "swing_low": swing_low_px, "swing_sl": swing_sl_px, "step_trail_sl": step_trail_px, "sl_source": sl_source, "exit_reason": ""})
-
-    pnl_obj = {
-        "net_pts": net_pts,
-        "net_rs": round(net_pts * lot_qty, 0),
-        "wins": sum(1 for t in closed_trades if t["pts"] > 0),
-        "losses": sum(1 for t in closed_trades if t["pts"] <= 0),
-        "open_pts": open_pts,
-        "open_rs": round(open_pts * lot_qty, 0),
-        "history": hist_rows
-    }
-
-    sig_obj = {
-        "status": st_txt, "bg": st_bg, "dir": active_dir, "trades": trades_cnt,
-        "entry": round(entry_px, 2), "sl": round(sl_px, 2), "sl_pts": sl_diff_pts,
-        "peak": round(peak_px, 2), "side": side, "time": entry_t,
-        "trail_sl": round(sl_px, 2) if active_dir != 0 else 0.0,
-        "swing_low": swing_low_px, "swing_sl": swing_sl_px,
-        "step_trail_sl": step_trail_px, "sl_source": sl_source, "exit_reason": last_exit_reason, "last_exit_reason": last_exit_reason, "swing_display_only": True,
-        "smi_hold": bool(smi_hold and active_dir != 0), "smi_strong_dir": smi_strong_i,
-        "smi_label": "STRONG CE BUY" if smi_strong_i == 1 else ("STRONG PE BUY" if smi_strong_i == -1 else "WAIT"),
-        "profit_trail_active": bool(trail_sl > 0),
-        "locked_pts": locked_pts, "locked_rs": round(locked_pts * lot_qty, 0),
-        "trail_next_step_sl": next_trail_sl, "trail_next_peak": next_peak, "trail_rule": "Profit trail active: exit only on CLOSE at/below 10% step trail SL or 15:15 EOD; swing SL display only until live-validated; VWAP/TS exit disabled once trail active",
-        "peak_profit_pts": peak_profit_pts,
-        "ce_mid": ce_mid, "pe_mid": pe_mid, "orb_tgts": orb_tgts,
-        "ce_vwap": round(ce_vw, 2), "pe_vwap": round(pe_vw, 2),
-        "ce_ts": round(ce_ts, 0), "pe_ts": round(pe_ts, 0),
-        "pills": list(reversed(pills)), "markers": markers
-    }
-    return sig_obj, pnl_obj
-
+        nxt=_cfg["target_pct_small"] if (last_pt.get("range_bound") or trades_cnt>=1) else _cfg["target_pct"]
+        st_txt=f"⏸ WAIT [SIMPLE: TS>0 priority (dot optional) + STR>0 + Price cross + Gamma>0 · Target {nxt:g}% · SL {_cfg['sl_pct']:g}%] · ({trades_cnt}/{state['max_trades']})"
+        st_bg="#334155"
+    realized=round(sum(t["pts"] for t in closed),2); net_pts=round(realized+open_pts,2)
+    hist=list(reversed(closed))
+    if active_dir:
+        hist.insert(0,{"in_t":entry_t,"out_t":"OPEN","side":side,"sl_px":round(sl_px,2),
+            "sl_p":round(sl_px-entry_px,1),"in_px":entry_px,
+            "out_px":round(float(last_b["cc"] if active_dir==1 else last_b["pc"]),2),
+            "pts":open_pts,"rs":round(open_pts*lot_qty,0),"tag":"🟢 RUNNING",
+            "peak":round(peak_px,2),"trail_sl":round(sl_px,2),"locked_pts":locked_pts,
+            "locked_rs":round(locked_pts*lot_qty,0),"swing_low":swing_low_px,"swing_sl":swing_sl_px,
+            "step_trail_sl":0.0,"sl_source":sl_source,"exit_reason":"",
+            "target_px":round(target_px,2),"target_pct":target_pct})
+    pnl_obj={"net_pts":net_pts,"net_rs":round(net_pts*lot_qty,0),
+        "wins":sum(1 for t in closed if t["pts"]>0),"losses":sum(1 for t in closed if t["pts"]<=0),
+        "open_pts":open_pts,"open_rs":round(open_pts*lot_qty,0),"history":hist}
+    sig_obj={"status":st_txt,"bg":st_bg,"dir":active_dir,"trades":trades_cnt,
+        "entry":round(entry_px,2),"sl":round(sl_px,2),"sl_pts":round(sl_px-entry_px,1) if active_dir else 0.0,
+        "peak":round(peak_px,2),"side":side,"time":entry_t,
+        "target_px":round(target_px,2) if active_dir else 0.0,"target_pct":target_pct if active_dir else 0.0,
+        "trail_sl":round(sl_px,2) if active_dir else 0.0,"swing_low":swing_low_px,"swing_sl":swing_sl_px,
+        "step_trail_sl":0.0,"sl_source":sl_source if active_dir else "",
+        "exit_reason":last_exit_reason,"last_exit_reason":last_exit_reason,"swing_display_only":False,
+        "smi_hold":False,"smi_strong_dir":0,"smi_label":"WAIT","profit_trail_active":False,
+        "locked_pts":locked_pts,"locked_rs":round(locked_pts*lot_qty,0),
+        "trail_next_step_sl":0.0,"trail_next_peak":0.0,
+        "trail_rule":f"Simple rule: TS>0 priority, dot optional; target {_cfg['target_pct']:g}% (range/2nd {_cfg['target_pct_small']:g}%), swing/{_cfg['sl_pct']:g}% SL, Gamma change exit, 15:15 EOD",
+        "simple_config":_cfg,
+        "peak_profit_pts":round(peak_px-entry_px,2) if active_dir else 0.0,
+        "ce_mid":0.0,"pe_mid":0.0,"orb_tgts":[round(target_px,2)] if active_dir else [],
+        "ce_vwap":last_pt.get("ce_vwap",0.0),"pe_vwap":last_pt.get("pe_vwap",0.0),
+        "ce_ts":round(last_pt.get("ce_ts",0),0),"pe_ts":round(last_pt.get("pe_ts",0),0),
+        "simple_strong_dir":last_pt.get("strong_dir",0),
+        "pills":list(reversed(pills)),"markers":markers}
+    return sig_obj,pnl_obj
 
 
 def load_chain_and_bars(idx_name, req_exp="", req_strike=0, reset_rotation=True):
@@ -1924,6 +1875,7 @@ def load_chain_and_bars(idx_name, req_exp="", req_strike=0, reset_rotation=True)
         today_iso = now_ist.strftime("%Y-%m-%d")
         valid_exps = sorted([e for e in raw_exps if isinstance(e, str) and e >= today_iso])[:6] or ["2026-12-29"]
         chosen_exp = req_exp if req_exp in valid_exps else valid_exps[0]
+        _exp_warn = "" if (not req_exp or req_exp in valid_exps) else f"EXPIRY CHECK: requested {req_exp} not in Dhan list, using {chosen_exp}"
 
         oc_resp = api.option_chain(under_security_id=under_id, under_exchange_segment=cfg["idx_exch"], expiry=chosen_exp)
         oc_data = oc_resp.get("data", dict()).get("data", dict()) if isinstance(oc_resp, dict) else dict()
@@ -1948,6 +1900,7 @@ def load_chain_and_bars(idx_name, req_exp="", req_strike=0, reset_rotation=True)
         all_k = sorted([int(k) for k in s_map.keys()])
         strikes = [k for k in all_k if abs(k - atm) <= cfg["step"] * 10] or all_k[:21]
         sel_st = req_strike if req_strike in strikes else (atm if atm in strikes else (strikes[len(strikes) // 2] if strikes else atm))
+        _st_warn = "" if (not req_strike or req_strike in strikes) else f"STRIKE CHECK: requested {req_strike} not in chain, using {sel_st}"
 
         with lock:
             state["index"] = idx_name
@@ -1959,6 +1912,7 @@ def load_chain_and_bars(idx_name, req_exp="", req_strike=0, reset_rotation=True)
             state["strike_map"] = s_map
             state["selected_strike"] = sel_st
             state["base_strike"] = sel_st; state["base_spot"] = spot
+            state["data_warning"] = " | ".join([x for x in (_exp_warn,_st_warn) if x])
             state["stopped"] = True
             state["auto_trade"] = False
             state["start_hm"] = "09:15"
@@ -2062,17 +2016,22 @@ def refresh_bars_and_signals():
     ce_r = raw_ce.get("data", dict()) if isinstance(raw_ce, dict) and isinstance(raw_ce.get("data"), dict) else dict()
     pe_r = raw_pe.get("data", dict()) if isinstance(raw_pe, dict) and isinstance(raw_pe.get("data"), dict) else dict()
 
-    n = min(len(ce_r.get("close", list())), len(pe_r.get("close", list())))
-
-    bars = list()
-    for i in range(n):
-        dt_b = datetime.fromtimestamp(ce_r["timestamp"][i], tz=IST)
-        if dt_b.strftime("%Y-%m-%d") != d_str:
-            continue
-        ts = dt_b.strftime("%H:%M")
-        co, ch, cl, cc, cv = float(ce_r["open"][i]), float(ce_r["high"][i]), float(ce_r["low"][i]), float(ce_r["close"][i]), float(ce_r["volume"][i] or 1)
-        po, ph, pl, pc, pv = float(pe_r["open"][i]), float(pe_r["high"][i]), float(pe_r["low"][i]), float(pe_r["close"][i]), float(pe_r["volume"][i] or 1)
-        bars.append({"t": ts, "co": co, "ch": ch, "cl": cl, "cc": cc, "cv": cv, "po": po, "ph": ph, "pl": pl, "pc": pc, "pv": pv, "ce_ts": 0.0, "pe_ts": 0.0})
+    # Align CE/PE by TIMESTAMP (31 Dec Sensex mismatch investigation:
+    # index-by-index pairing corrupts bars if one leg misses a minute).
+    def _by_ts(r):
+        out={}
+        for i in range(len(r.get("close",list()))):
+            try:
+                dt_b=datetime.fromtimestamp(r["timestamp"][i],tz=IST)
+                if dt_b.strftime("%Y-%m-%d")!=d_str: continue
+                out[dt_b.strftime("%H:%M")]=(float(r["open"][i]),float(r["high"][i]),float(r["low"][i]),float(r["close"][i]),float(r["volume"][i] or 1))
+            except Exception: pass
+        return out
+    _ce_by,_pe_by=_by_ts(ce_r),_by_ts(pe_r)
+    bars=list()
+    for ts in sorted(set(_ce_by)&set(_pe_by)):
+        co,ch,cl,cc,cv=_ce_by[ts]; po,ph,pl,pc,pv=_pe_by[ts]
+        bars.append({"t":ts,"co":co,"ch":ch,"cl":cl,"cc":cc,"cv":cv,"po":po,"ph":ph,"pl":pl,"pc":pc,"pv":pv,"ce_ts":0.0,"pe_ts":0.0})
 
     #q = api.quote_data(securities={cfg["idx_exch"]: [int(cfg["spot_id"])], cfg["seg"]: [int(pair["ce_id"]), int(pair["pe_id"])]}).get("data", dict()).get("data", dict())
     raw_q = api.quote_data(securities={cfg["idx_exch"]: [int(cfg["spot_id"])], cfg["seg"]: [int(pair["ce_id"]), int(pair["pe_id"])]})
@@ -2131,12 +2090,15 @@ def refresh_bars_and_signals():
                             float(state.get("zone_res", 0) or 0),
                             float(state.get("zone_sup", 0) or 0),
                             context_key=f"{idx}:{sel}:{state.get('selected_exp','')}:{d_str}", tick_profile=_tick_snap,
-                            smi_enabled=bool(state.get("ui_config",{}).get("show_smi", False)), cpr=_cpr)
+                            smi_enabled=bool(state.get("ui_config",{}).get("show_smi", False)), cpr=_cpr,
+                            simple_cfg=state.get("simple_config"))
     chart = [{
         "t": b["t"],
         "co": round(b["co"], 2), "ch": round(b["ch"], 2), "cl": round(b["cl"], 2), "ce": round(b["cc"], 2),
         "po": round(b["po"], 2), "ph": round(b["ph"], 2), "pl": round(b["pl"], 2), "pe": round(b["pc"], 2),
-        "ce_ts": b.get("ce_ts", 0.0), "pe_ts": b.get("pe_ts", 0.0)
+        "ce_ts": b.get("ce_ts", 0.0), "pe_ts": b.get("pe_ts", 0.0),
+        "ce_str": b.get("ce_str",0.0), "pe_str": b.get("pe_str",0.0),
+        "gamma_ce": b.get("gamma_ce",0.0), "gamma_pe": b.get("gamma_pe",0.0)
     } for b in bars]
 
     apply_live_pnl(sig, pnl, ce_live, pe_live, lot_qty)
@@ -2179,6 +2141,9 @@ def refresh_bars_and_signals():
         state["sig"] = sig
         state["pnl"] = pnl
         state["phase1"] = phase1
+        _dq=(phase1.get("data_quality",{}) or {}).get("warning","") if isinstance(phase1,dict) else ""
+        if _dq and _dq not in str(state.get("data_warning","")):
+            state["data_warning"]=" | ".join([x for x in (str(state.get("data_warning","")),_dq) if x])
         state["zone_alert"] = z_msg
         state["trades_today"] = sig["trades"]
         _hist=[t for t in pnl.get("history",[]) if t.get("out_t")!="OPEN"]
@@ -2292,6 +2257,15 @@ def api_cfg():
             state["start_hm"] = datetime.now(IST).strftime("%H:%M") if state["auto_trade"] else "09:15"
             log_order(f"MODE -> {'LIVE TRADE (REAL DHAN)' if state['auto_trade'] else 'PAPER TRADE (FULL DAY P&L)'}")
             return jsonify({"ok": True})
+        if any(k in d for k in ("simple_target_pct","simple_target_pct_small","simple_sl_pct")):
+            _sc=state.setdefault("simple_config",{"target_pct":10.0,"target_pct_small":5.0,"sl_pct":8.0})
+            for _dk,_k in (("simple_target_pct","target_pct"),("simple_target_pct_small","target_pct_small"),("simple_sl_pct","sl_pct")):
+                if _dk in d: _sc[_k]=d[_dk]
+            state["simple_config"]=_simple_cfg(_sc)  # clamp/sanitise
+            log_order(f"SIMPLE % -> Target {state['simple_config']['target_pct']:g}% · Range/2nd {state['simple_config']['target_pct_small']:g}% · SL {state['simple_config']['sl_pct']:g}%")
+            if dhan_client["api"]:
+                threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
+            return jsonify({"ok": True, "simple_config": state["simple_config"]})
         if "show_dex" in d or "show_dom" in d or "show_smi" in d or "show_cpr" in d:
             cfg_ui=state.setdefault("ui_config",{"show_dex":False,"show_dom":False,"show_smi":False,"show_cpr":False})
             for _k in ("show_dex","show_dom","show_smi","show_cpr"):
@@ -2532,9 +2506,15 @@ HTML += '<div class="box" style="overflow-x:auto" id="scrollWrap"><canvas id="cv
 HTML += '<div id="tsPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
 HTML += '<div style="font-size:10px;font-weight:800;color:#38bdf8;padding-left:10px">DUAL CE (BLUE) & PE (RED) TRENDSCALPER (-100 TO +100) - ZERO CROSSOVER DOTS</div>'
 HTML += '<canvas id="tsCv" height="145"></canvas></div>'
+HTML += '<div id="strGammaWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
+HTML += '<div style="font-size:10px;font-weight:800;color:#f59e0b;padding-left:10px">STR (CE GREEN / PE RED) + GAMMASCALPER (CE TEAL / PE PINK) - ZERO LINE</div>'
+HTML += '<canvas id="strGammaCv" height="110"></canvas></div>'
 HTML += '<div id="smiPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px;display:none">'
 HTML += '<div style="font-size:10px;font-weight:800;color:#f59e0b;padding-left:10px">SMI BARS - <span style="color:#10b981">GREEN = CALL</span> / <span style="color:#ef4444">RED = PUT</span> - &#9670; = VOLUME SPIKE (x = multiple) &nbsp;<span id="smiLbl" style="color:var(--sub)"></span></div>'
 HTML += '<canvas id="smiCv" height="110"></canvas></div></div>'
+HTML += '<div id="simpleRule" style="font-size:13px;font-weight:900;text-align:center;margin-top:6px;padding:7px;border-radius:6px;background:var(--bar)">SIMPLE RULE: WAIT</div>'
+HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>TS&gt;0 priority · dot continue optional</span><span>Target %</span><input id="simpleTgtPct" type="number" value="10" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>Range/2nd %</span><input id="simpleTgtSmallPct" type="number" value="5" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>SL %</span><input id="simpleSlPct" type="number" value="8" min="0.5" max="30" step="0.5" style="width:52px" onchange="saveSimpleCfg()"></div>'
+HTML += '<div id="dataWarn" style="display:none;background:#7c2d12;color:#ffedd5;padding:6px 12px;font-size:11px;font-weight:800;margin-top:4px"></div>'
 HTML += '<div id="dirBig" style="font-size:26px;font-weight:900;text-align:center;margin-top:6px">WAIT</div>'
 HTML += '<div id="smiStrong" style="display:none">SMI: WAIT</div>'
 HTML += '<div id="riskLine" style="font-size:11px;font-weight:800;text-align:center;color:var(--sub)"></div>'
@@ -2665,6 +2645,15 @@ async function saveCpr(){
   const h=Number(document.getElementById('cprH').value||0), l=Number(document.getElementById('cprL').value||0), c=Number(document.getElementById('cprC').value||0);
   try{ await fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cpr_prev_high:h,cpr_prev_low:l,cpr_prev_close:c})}); }catch(e){}
 }
+async function saveSimpleCfg(){
+  const t=Number(document.getElementById('simpleTgtPct').value||10), s=Number(document.getElementById('simpleTgtSmallPct').value||5), sl=Number(document.getElementById('simpleSlPct').value||8);
+  try{ localStorage.setItem('ot_simple_cfg',JSON.stringify({t:t,s:s,sl:sl})); }catch(e){}
+  try{ await fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({simple_target_pct:t,simple_target_pct_small:s,simple_sl_pct:sl})}); }catch(e){}
+}
+(function(){ try{ const v=JSON.parse(localStorage.getItem('ot_simple_cfg')||'null');
+  if(v){ document.getElementById('simpleTgtPct').value=v.t??10; document.getElementById('simpleTgtSmallPct').value=v.s??5; document.getElementById('simpleSlPct').value=v.sl??8;
+    fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({simple_target_pct:v.t??10,simple_target_pct_small:v.s??5,simple_sl_pct:v.sl??8})}); }
+}catch(e){} })();
 
 function toggleTsChart(){
   showTs = !showTs;
@@ -2921,11 +2910,26 @@ HTML += """
   }
 
   if(showTs) drawTs(d);
+  drawStrGamma(d);
   if(d.ui_config && d.ui_config.show_smi === true) drawSmi(d);
   if(autoFollow && hoverIdx < 0) wrap.scrollLeft = wrap.scrollWidth;
 }
 """
 HTML += """
+function drawStrGamma(d){
+  const el=document.getElementById('strGammaCv'); if(!el||!d.chart||!d.chart.length) return;
+  const wrap=document.getElementById('scrollWrap');
+  const w=Math.max(wrap.clientWidth-18, d.chart.length*pxPerBar+90), h=110;
+  el.width=w; el.height=h; el.style.width=w+'px';
+  const ctx=el.getContext('2d'); ctx.clearRect(0,0,w,h);
+  const vals=[]; d.chart.forEach(pt=>{vals.push(pt.ce_str||0,pt.pe_str||0,pt.gamma_ce||0,pt.gamma_pe||0);});
+  const mx=Math.max(20,...vals.map(v=>Math.abs(v)));
+  const toX=i=>12+i*pxPerBar, toY=v=>h/2-(v/mx)*(h/2-8);
+  ctx.strokeStyle='#475569'; ctx.setLineDash([4,4]); ctx.beginPath(); ctx.moveTo(0,toY(0)); ctx.lineTo(w,toY(0)); ctx.stroke(); ctx.setLineDash([]);
+  const line=(key,col)=>{ctx.strokeStyle=col;ctx.lineWidth=2;ctx.beginPath();d.chart.forEach((pt,i)=>{const x=toX(i),y=toY(pt[key]||0);i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.stroke();};
+  line('ce_str','#10b981'); line('pe_str','#ef4444'); line('gamma_ce','#14b8a6'); line('gamma_pe','#f472b6');
+  ctx.font='bold 10px sans-serif'; ctx.fillStyle='#94a3b8'; ctx.fillText('0',w-70,toY(0)+3);
+}
 function drawTs(d){
   const cv = document.getElementById('tsCv'), wrap = document.getElementById('scrollWrap');
   if(!cv || !d.chart || d.chart.length < 2) return;
@@ -3166,7 +3170,7 @@ HTML += """
     const _sg=d.sig||{};
     const _trail=(_sg.trail_sl||p.trail_sl||0), _next=(_sg.trail_next_step_sl||p.trail_next_step_sl||0), _npeak=(_sg.trail_next_peak||p.trail_next_peak||0);
     const _swing=(_sg.swing_sl||0), _src=(_sg.sl_source||'-');
-    document.getElementById('trailInPnl').innerText = _trail>0 ? ('Swing SL: Rs '+_swing.toFixed(2)+' | Trail SL: Rs '+_trail.toFixed(2)+' | Locked '+((_sg.locked_pts||p.locked_pts||0)>=0?'+':'')+(_sg.locked_pts||p.locked_pts||0)+'p | Source: '+_src+' | Next 10% SL: Rs '+_next.toFixed(2)+' at Peak Rs '+_npeak.toFixed(2)) : 'Swing SL: - | Trail SL: - | Next 10% SL: -';
+    document.getElementById('trailInPnl').innerText = (_sg.target_px>0 ? ('Target '+_sg.target_pct+'%: Rs '+_sg.target_px.toFixed(2)+' | SL: Rs '+_trail.toFixed(2)+' ('+_src+') | Locked '+((_sg.locked_pts||0)>=0?'+':'')+(_sg.locked_pts||0)+'p | Gamma change exit') : (_trail>0 ? ('Swing SL: Rs '+_swing.toFixed(2)+' | Trail SL: Rs '+_trail.toFixed(2)+' | Locked '+((_sg.locked_pts||p.locked_pts||0)>=0?'+':'')+(_sg.locked_pts||p.locked_pts||0)+'p | Source: '+_src+' | Next 10% SL: Rs '+_next.toFixed(2)+' at Peak Rs '+_npeak.toFixed(2)) : 'Swing SL: - | Trail SL: - | Next 10% SL: -'));
     const _co=(d.ce_open||((d.chart||[])[0]||{}).co||0), _po=(d.pe_open||((d.chart||[])[0]||{}).po||0);
     const _cc=_co>d.ce_ltp?'#10b981':'#ef4444', _pc=_po>d.pe_ltp?'#10b981':'#ef4444';
     const _ce=document.getElementById('ceKpi'), _pe=document.getElementById('peKpi');
@@ -3287,6 +3291,13 @@ HTML += """
       raEl.style.display = 'none';
     }
     document.getElementById('strikeBody').innerHTML = (ph.strike_table||new Array()).map(r=>'<tr'+(r.selected?' style="font-weight:800"':'')+'><td>'+r.strike+(r.selected?' *':'')+'</td><td><span style="color:'+((r.ce_ltp_colour||r.ce_colour)==='green'?'#10b981':'#ef4444')+'"><b>'+(r.ce_ltp||0).toFixed(2)+' '+(r.ce_arrow_vs_open||r.ce_arrow||'')+'</b></span> / <span style="color:'+(r.ce_colour==='green'?'#10b981':'#ef4444')+'">'+(r.ce_sellers_sl||0).toFixed(2)+' '+(r.ce_arrow||'')+'</span></td><td>'+dotHtml(r.ce_dots)+'</td><td><span style="color:'+((r.pe_ltp_colour||r.pe_colour)==='green'?'#10b981':'#ef4444')+'"><b>'+(r.pe_ltp||0).toFixed(2)+' '+(r.pe_arrow_vs_open||r.pe_arrow||'')+'</b></span> / <span style="color:'+(r.pe_colour==='green'?'#10b981':'#ef4444')+'">'+(r.pe_sellers_sl||0).toFixed(2)+' '+(r.pe_arrow||'')+'</span></td><td>'+dotHtml(r.pe_dots)+'</td><td>'+(r.meter||0).toFixed(2)+'</td></tr>').join('');
+    const sr=ph.simple_rule||{}; const srEl=document.getElementById('simpleRule');
+    const _srCe=sr.ce||{},_srPe=sr.pe||{};
+    srEl.innerText='SIMPLE 4-CHART: '+(sr.label||'WAIT')+' | CE STR '+(_srCe.str??0)+' TS '+(_srCe.ts??0)+' x'+(_srCe.ts_streak??0)+' Gamma '+(_srCe.gamma??0)+' | PE STR '+(_srPe.str??0)+' TS '+(_srPe.ts??0)+' x'+(_srPe.ts_streak??0)+' Gamma '+(_srPe.gamma??0)+' | Target '+(sr.target_pct_next??10)+'%'+(sr.range_bound?' (range)':'')+' | SL '+((sr.config||{}).sl_pct??8)+'% | TS>0 priority, dot optional';
+    const _sc=d.simple_config||sr.config||{}; [['simpleTgtPct',_sc.target_pct],['simpleTgtSmallPct',_sc.target_pct_small],['simpleSlPct',_sc.sl_pct]].forEach(([id,v])=>{ const el=document.getElementById(id); if(el&&v!=null&&document.activeElement!==el) el.value=v; });
+    srEl.style.color=sr.strong_dir===1?'#10b981':(sr.strong_dir===-1?'#ef4444':'#94a3b8');
+    const dw=document.getElementById('dataWarn'); const dwTxt=d.data_warning||((ph.data_quality||{}).warning||'');
+    if(dwTxt){dw.style.display='block';dw.innerText='⚠️ '+dwTxt;}else dw.style.display='none';
     const dirEl=document.getElementById('dirBig'); dirEl.innerText=ph.direction||'WAIT';
     dirEl.style.color=(ph.direction||'').startsWith('CALL')?'#10b981':((ph.direction||'').startsWith('PUT')?'#ef4444':'#94a3b8');
     document.getElementById('strZero').innerText=((ph.str_zero||{}).value||0).toFixed(2);
