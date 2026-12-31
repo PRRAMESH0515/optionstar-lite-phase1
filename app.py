@@ -69,6 +69,7 @@ state = {
     # Manual POC override (Ramesh 31 Dec): OptionStar POC typed in UI.
     # 0 = auto (candle/tick) for that leg; >0 overrides entry + display.
     "manual_poc": {"ce": 0.0, "pe": 0.0},
+    "manual_poc_store": {},  # same-day per index/strike/expiry (31 Dec persist fix)
     "cpr_prev": {"high": 0.0, "low": 0.0, "close": 0.0},
     "chart": list(),
     "pnl": {
@@ -1469,6 +1470,26 @@ def _manual_poc(src=None):
         if v != v or v in (float("inf"), float("-inf")) or v <= 0: return 0.0
         return round(min(v, 100000.0), 2)
     return {"ce": _px("ce"), "pe": _px("pe")}
+def _manual_poc_key(index=None, strike=None, exp=None):
+    return f"{datetime.now(IST).strftime('%Y-%m-%d')}|{index or state.get('index','')}|{int(strike or state.get('selected_strike',0) or 0)}|{exp if exp is not None else state.get('selected_exp','')}"
+def _manual_poc_save_current():
+    """Persist current manual POC under its strike key (same day)."""
+    mp=_manual_poc(state.get("manual_poc"))
+    store=state.setdefault("manual_poc_store",{})
+    # prune other days
+    today=datetime.now(IST).strftime('%Y-%m-%d')
+    for k in list(store):
+        if not k.startswith(today+"|"): del store[k]
+    if mp["ce"]>0 or mp["pe"]>0:
+        store[_manual_poc_key()]=mp
+    return mp
+def _manual_poc_restore(index=None, strike=None, exp=None):
+    """Restore saved manual POC for a strike (switch back / restart
+    re-post); zero only if never saved for that strike today."""
+    store=state.setdefault("manual_poc_store",{})
+    mp=_manual_poc(store.get(_manual_poc_key(index,strike,exp),{}))
+    state["manual_poc"]=mp
+    return mp
 def _simple_series(bars, manual_poc=None):
     bars=[b for b in (bars or []) if float(b.get("cc",0) or 0)>0 and float(b.get("pc",0) or 0)>0]
     if not bars: return []
@@ -1501,8 +1522,8 @@ def _simple_series(bars, manual_poc=None):
         pe_dist=((pc-pe_vw)/pe_vw*100.0) if pe_vw else 0.0
         ce_body=((cc-co)/co*100.0) if co else 0.0
         pe_body=((pc-po)/po*100.0) if po else 0.0
-        ce_pct=1.2*ce_dist+0.35*ce_mom+0.5*ce_body
-        pe_pct=1.2*pe_dist+0.35*pe_mom+0.5*pe_body
+        ce_pct=0.8*ce_dist+0.6*ce_mom+0.5*ce_body  # circled POC-bounce: TS crosses on reclaim, not hours late
+        pe_pct=0.8*pe_dist+0.6*pe_mom+0.5*pe_body
         ce_sm=alpha*ce_pct+(1-alpha)*ce_sm  # seed 0: first expiry bar must not poison EMA
         pe_sm=alpha*pe_pct+(1-alpha)*pe_sm
         ce_ts=100.0*math.tanh(ce_sm*0.18); pe_ts=100.0*math.tanh(pe_sm*0.18)
@@ -1525,7 +1546,7 @@ def _simple_series(bars, manual_poc=None):
         else: pe_cross_age+=1
         gamma_raw=max(-15.0,min(15.0,(ce_ts-pe_ts)/7.0))
         gamma_ema=0.35*gamma_raw+0.65*(gamma_ema or 0.0)
-        _str_raw=1.2*(ce_dist-pe_dist)+0.35*(ce_mom-pe_mom)
+        _str_raw=0.8*(ce_dist-pe_dist)+0.6*(ce_mom-pe_mom)
         str_ema=0.30*_str_raw+0.70*(str_ema or 0.0)
         str_v=str_ema
         recent_crosses=sum(1 for x in crosses if i-x<30)
@@ -1537,10 +1558,14 @@ def _simple_series(bars, manual_poc=None):
         # close above prev close (red-candle flicker broke strong state).
         _prev_cc=float(prev["cc"]); _prev_pc=float(prev["pc"])
         _ce_poc_eff=_mpoc["ce"] or ce_poc; _pe_poc_eff=_mpoc["pe"] or pe_poc
+        # Not late/extended (31 Dec 12:06 PE 294 vs VWAP270/POC262):
+        # cap 8% above VWAP and 10% above POC (was 12% VWAP only, so
+        # flicker re-transition chased extended price). Morning circled
+        # entries near POC/VWAP reclaim pass easily.
         ce_strong=bool(str_v>0 and ce_ts>0 and ce_ts>pe_ts and cc>pc and gamma_ema>0
-                       and cc>ce_vw and cc>_ce_poc_eff and cc<=ce_vw*1.12 and (cc>=co or cc>_prev_cc))
+                       and cc>=ce_vw*0.99 and cc>_ce_poc_eff and cc<=ce_vw*1.08 and cc<=_ce_poc_eff*1.10 and (cc>=co or cc>_prev_cc))
         pe_strong=bool(str_v<0 and pe_ts>0 and pe_ts>ce_ts and pc>cc and gamma_ema<0
-                       and pc>pe_vw and pc>_pe_poc_eff and pc<=pe_vw*1.12 and (pc>=po or pc>_prev_pc))
+                       and pc>=pe_vw*0.99 and pc>_pe_poc_eff and pc<=pe_vw*1.08 and pc<=_pe_poc_eff*1.10 and (pc>=po or pc>_prev_pc))
         # both cannot be strong (price/gamma opposite); keep stronger TS if data glitch
         if ce_strong and pe_strong:
             if ce_ts>=pe_ts: pe_strong=False
@@ -1554,7 +1579,7 @@ def _simple_series(bars, manual_poc=None):
             "ce_poc_auto":round(ce_poc,2),"pe_poc_auto":round(pe_poc,2),
             "ce_poc_manual":bool(_mpoc["ce"]),"pe_poc_manual":bool(_mpoc["pe"]),
             "ce_above_vwap_poc":bool(cc>ce_vw and cc>_ce_poc_eff),"pe_above_vwap_poc":bool(pc>pe_vw and pc>_pe_poc_eff),
-            "ce_extended":bool(ce_vw and cc>ce_vw*1.12),"pe_extended":bool(pe_vw and pc>pe_vw*1.12),
+            "ce_extended":bool(ce_vw and (cc>ce_vw*1.08 or cc>_ce_poc_eff*1.10)),"pe_extended":bool(pe_vw and (pc>pe_vw*1.08 or pc>_pe_poc_eff*1.10)),
             "ce_vwap":round(ce_vw,2),"pe_vwap":round(pe_vw,2),
             "range_bound":range_bound,"recent_crosses":recent_crosses,
             "ce_strong":ce_strong,"pe_strong":pe_strong,
@@ -1575,7 +1600,7 @@ def compute_simple_rule(bars, trades_today=0, cfg=None, manual_poc=None):
         "ce":{"price":round(float(b["cc"]),2),"str":last["ce_str"],"ts":last["ce_ts"],"ts_streak":last["ce_ts_streak"],"dot_continue":last["ce_ts_streak"]>=3,"gamma":last["gamma_ce"],"poc":last["ce_poc"],"poc_auto":last.get("ce_poc_auto",0),"poc_manual":last.get("ce_poc_manual",False),"vwap":last["ce_vwap"],"price_cross":bool(float(b["cc"])>float(b["pc"])),"above_vwap_poc":last.get("ce_above_vwap_poc",False),"extended":last.get("ce_extended",False),"strong":last["ce_strong"]},
         "pe":{"price":round(float(b["pc"]),2),"str":last["pe_str"],"ts":last["pe_ts"],"ts_streak":last["pe_ts_streak"],"dot_continue":last["pe_ts_streak"]>=3,"gamma":last["gamma_pe"],"poc":last["pe_poc"],"poc_auto":last.get("pe_poc_auto",0),"poc_manual":last.get("pe_poc_manual",False),"vwap":last["pe_vwap"],"price_cross":bool(float(b["pc"])>float(b["cc"])),"above_vwap_poc":last.get("pe_above_vwap_poc",False),"extended":last.get("pe_extended",False),"strong":last["pe_strong"]},
         "series":series[-60:],
-        "rule":f"TS>0 priority (dot continue optional) + STR>0 + price cross + price>VWAP/POC (not >12% extended) + Gamma>0 = STRONG BUY; Gamma change exit; Target {cfg['target_pct']:g}% (range/2nd {cfg['target_pct_small']:g}%); SL swing/{cfg['sl_pct']:g}%"}
+        "rule":f"TS>0 priority (dot continue optional) + STR>0 + price cross + price>VWAP/POC (not extended) + Gamma>0 = STRONG BUY; Gamma change exit; Target {cfg['target_pct']:g}% (range/2nd {cfg['target_pct_small']:g}%); SL swing/{cfg['sl_pct']:g}%"}
 
 def _simple_sl(entry_px, lows, sl_pct=8.0):
     """Swing-low SL preferred if sensibly below entry, else sl_pct% SL.
@@ -1806,7 +1831,8 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
     pills=[]; markers=[]; closed=[]
     ce_l_h=[]; pe_l_h=[]
     gamma_against=0
-    episode_lock_dir=0  # after exit, same-dir re-entry only after TS<=0 reset
+    episode_lock_dir=0  # after exit, same-dir re-entry after TS<=0 reset OR POC/VWAP retest
+    retest_since_exit=False; strong_onset_idx=-100; strong_onset_dir=0
     last_idx=len(bars)-1
     for i,b in enumerate(bars):
         ts=str(b["t"]); mins=int(ts[:2])*60+int(ts[3:5])
@@ -1818,7 +1844,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         b["ce_str"]=pt["ce_str"]; b["pe_str"]=pt["pe_str"]
         b["gamma_ce"]=pt["gamma_ce"]; b["gamma_pe"]=pt["gamma_pe"]
         confirmed=i<last_idx
-        sess_ok=(9*60+20)<=mins<=(15*60+14)
+        sess_ok=(9*60+16)<=mins<=(15*60+14)  # circled morning entries from 09:16
         eod=mins>=(15*60+15)
         # --- exit first (so re-entry same bar impossible) ---
         if active_dir!=0 and confirmed:
@@ -1861,17 +1887,24 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
                         "target_px":round(target_px,2),"target_pct":target_pct})
                     pills.append({"t":ts,"txt":f"{tag} @ ₹{ex_px:.2f} ({pts:+.1f})","clr":"#16a34a" if pts>=0 else "#dc2626"})
                 markers.append({"idx":i,"px":round(ex_px,2),"lbl":f"✖ {pts:+.0f}","clr":"#eab308","above":True,"entry":entry_px,"sl":sl_px,"t":ts})
-                episode_lock_dir=active_dir
+                episode_lock_dir=active_dir; retest_since_exit=False
                 active_dir=0; last_exit_idx=i; gamma_against=0
                 continue
         # episode reset: TS of locked direction back <=0
         if episode_lock_dir==1 and pt.get("ce_ts",0)<=0: episode_lock_dir=0
         if episode_lock_dir==-1 and pt.get("pe_ts",0)<=0: episode_lock_dir=0
+        # retest since exit: held-leg price came back near POC/VWAP
+        if episode_lock_dir==1 and pt.get("ce_poc") and cc<=max(pt["ce_poc"],pt.get("ce_vwap",0))*1.03: retest_since_exit=True
+        if episode_lock_dir==-1 and pt.get("pe_poc") and pc<=max(pt["pe_poc"],pt.get("pe_vwap",0))*1.03: retest_since_exit=True
+        if pt["strong_dir"]!=0 and pt["strong_dir"]!=strong_onset_dir:
+            strong_onset_dir=pt["strong_dir"]; strong_onset_idx=i
+        elif pt["strong_dir"]==0:
+            strong_onset_dir=0
         # --- entry: transition into strong, or strong at session start ---
         # Full-day simulation for history. Phase = replay (before
         # start_hm) or live (from start_hm); each phase has its own
         # budget, so replay history never eats the live budget.
-        if active_dir==0 and confirmed and sess_ok and i-last_exit_idx>=5:
+        if active_dir==0 and confirmed and sess_ok and i-last_exit_idx>=2:  # 2-bar cooldown (was 5, missed re-entries)
             _replay_phase = mins<st_mins
             _phase_closed=[t for t in closed if bool(t.get("replay"))==_replay_phase]
             _phase_trades=replay_trades if _replay_phase else trades_cnt
@@ -1883,8 +1916,13 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
                      and sum(t["rs"] for t in _phase_closed)>-2500)
             prev_dir=series[i-1]["strong_dir"] if i else 0
             _at_start = (i==0 or (int(str(bars[i-1]["t"])[:2])*60+int(str(bars[i-1]["t"])[3:5]))<st_mins)
-            want=pt["strong_dir"] if (pt["strong_dir"]!=prev_dir or _at_start) else 0
-            if want!=0 and want==episode_lock_dir: want=0
+            # Fresh onset only: enter within 3 bars of strong onset, or
+            # on POC/VWAP retest re-entry. Flicker re-transition at an
+            # extended price hours into same episode = no late chase.
+            _fresh=(i-strong_onset_idx<=3)
+            _retest_entry=bool(episode_lock_dir==pt["strong_dir"] and retest_since_exit)
+            want=pt["strong_dir"] if ((pt["strong_dir"]!=prev_dir or _at_start) and (_fresh or _retest_entry or _at_start)) else 0
+            if want!=0 and want==episode_lock_dir and not retest_since_exit: want=0
             if risk_ok and want!=0:
                 target_pct=_cfg["target_pct_small"] if (pt["range_bound"] or _phase_trades>=1) else _cfg["target_pct"]
                 if want==1:
@@ -1897,7 +1935,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
                     if _replay_phase: replay_trades+=1
                     else: trades_cnt+=1
                     peak_px=entry_px; entry_t=ts; entry_idx=i; entry_mins=mins
-                    swing_low_px=swing_sl_px=0.0; gamma_against=0
+                    swing_low_px=swing_sl_px=0.0; gamma_against=0; retest_since_exit=False
                     lbl="STRONG CE BUY" if want==1 else "STRONG PE BUY"
                     pills.append({"t":ts,"txt":f"▲ {lbl} ₹{entry_px:.2f} | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source})","clr":"#059669" if want==1 else "#dc2626"})
                     markers.append({"idx":i,"px":entry_px,"lbl":f"▲ {'CE' if want==1 else 'PE'} STRONG","clr":"#059669" if want==1 else "#dc2626","above":False,"entry":entry_px,"sl":sl_px,"t":ts})
@@ -2012,6 +2050,7 @@ def load_chain_and_bars(idx_name, req_exp="", req_strike=0, reset_rotation=True)
             state["strikes"] = strikes
             state["strike_map"] = s_map
             state["selected_strike"] = sel_st
+            _manual_poc_restore(idx_name, sel_st, chosen_exp)
             state["base_strike"] = sel_st; state["base_spot"] = spot
             state["data_warning"] = " | ".join([x for x in (_exp_warn,_st_warn) if x])
             state["stopped"] = True
@@ -2277,7 +2316,7 @@ def refresh_bars_and_signals():
         with lock:
             state["selected_strike"] = live_atm
             state["start_hm"] = datetime.now(IST).strftime("%H:%M")  # live budget fresh; history = full-day replay of new strike
-            state["manual_poc"] = {"ce": 0.0, "pe": 0.0}  # old-strike POC invalid
+            _manual_poc_save_current(); _manual_poc_restore(idx, live_atm, state.get("selected_exp",""))
             state["base_strike"] = live_atm; state["base_spot"] = sp_live
             state["strike_trade_count"] = 0
             state["next_prod"] = "INTRA"
@@ -2301,7 +2340,7 @@ def refresh_bars_and_signals():
                         if abs(sp_live - int(state.get("base_strike") or int(sel))) >= (500 if idx=="SENSEX" else 150) and str(itm_st) in s_map and itm_st != int(sel):
                             state["selected_strike"] = itm_st
                             state["start_hm"] = datetime.now(IST).strftime("%H:%M")
-                            state["manual_poc"] = {"ce": 0.0, "pe": 0.0}
+                            _manual_poc_save_current(); _manual_poc_restore(idx, itm_st, state.get("selected_exp",""))
                             state["strike_trade_count"] = 0
                             state["next_prod"] = "INTRA"
                             log_order(f"🛡️ 2/2 DONE ON {sel} -> AUTO SHIFT TO ITM {itm_st} (INTRA)")
@@ -2385,6 +2424,10 @@ def api_cfg():
                 if "manual_pe_poc" in d: _mp["pe"]=d["manual_pe_poc"]
                 _mp=_manual_poc(_mp)
             state["manual_poc"]=_mp
+            if d.get("manual_poc_clear"):
+                state.setdefault("manual_poc_store",{}).pop(_manual_poc_key(),None)
+            else:
+                _manual_poc_save_current()
             log_order(f"MANUAL POC -> CALL {_mp['ce']:g} · PUT {_mp['pe']:g} (0=auto)")
             if dhan_client["api"]:
                 threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
@@ -2441,7 +2484,8 @@ def api_cfg():
         with lock:
             _now_hm=datetime.now(IST).strftime("%H:%M")
             state["start_hm"]=_now_hm if _now_hm>"09:20" else "09:15"
-            state["manual_poc"]={"ce":0.0,"pe":0.0}  # POC is strike-specific
+            _manual_poc_save_current()  # persist old strike POC same day
+            _manual_poc_restore(d.get("index", state["index"]), int(d.get("strike",0) or state.get("selected_strike",0)), d.get("exp", state.get("selected_exp","")))
         threading.Thread(target=load_chain_and_bars, args=(d.get("index", state["index"]), d.get("exp", ""), int(d.get("strike", 0)), True), daemon=True).start()
     elif dhan_client["api"]:
         threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
@@ -2481,6 +2525,11 @@ def api_stop():
 @require_app_password
 def api_start():
     with lock:
+        _mp=_manual_poc(state.get("manual_poc"))
+        if _mp["ce"]<=0 or _mp["pe"]<=0:
+            _msg="MANUAL POC REQUIRED: enter OptionStar CALL + PUT POC, click Set POC, then START"
+            log_order("⚠️ START BLOCKED · "+_msg)
+            return jsonify({"ok": False, "error": _msg, "manual_poc": _mp})
         state["stopped"] = False
         # Preserve session start (strike switch / auto GO LIVE time);
         # explicit Reset restores full-day paper replay from 09:15.
@@ -2645,7 +2694,7 @@ HTML += '<div style="font-size:10px;font-weight:800;color:#f59e0b;padding-left:1
 HTML += '<canvas id="smiCv" height="110"></canvas></div></div>'
 HTML += '<div id="simpleRule" style="font-size:13px;font-weight:900;text-align:center;margin-top:6px;padding:7px;border-radius:6px;background:var(--bar)">SIMPLE RULE: WAIT</div>'
 HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>TS&gt;0 priority · dot continue optional</span><span>Target %</span><input id="simpleTgtPct" type="number" value="10" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>Range/2nd %</span><input id="simpleTgtSmallPct" type="number" value="5" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>SL %</span><input id="simpleSlPct" type="number" value="8" min="0.5" max="30" step="0.5" style="width:52px" onchange="saveSimpleCfg()"></div>'
-HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>Manual POC (OptionStar):</span><span>CALL</span><input id="manualCePoc" type="number" min="0" step="0.05" placeholder="auto" style="width:76px" onchange="saveManualPoc()"><span>PUT</span><input id="manualPePoc" type="number" min="0" step="0.05" placeholder="auto" style="width:76px" onchange="saveManualPoc()"><button onclick="saveManualPoc()" style="background:#334155">Set POC</button><button onclick="clearManualPoc()" style="background:#7f1d1d">Clear POC</button><span id="manualPocStatus" style="color:var(--sub)">AUTO POC</span></div>'
+HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>Manual POC (OptionStar):</span><span>CALL</span><input id="manualCePoc" type="number" min="0" step="0.05" placeholder="required" style="width:76px" onchange="saveManualPoc()"><span>PUT</span><input id="manualPePoc" type="number" min="0" step="0.05" placeholder="required" style="width:76px" onchange="saveManualPoc()"><button onclick="saveManualPoc()" style="background:#334155">Set POC</button><button onclick="clearManualPoc()" style="background:#7f1d1d">Clear POC</button><span id="manualPocStatus" style="color:var(--sub)">AUTO POC</span></div>'
 HTML += '<div id="dataWarn" style="display:none;background:#7c2d12;color:#ffedd5;padding:6px 12px;font-size:11px;font-weight:800;margin-top:4px"></div>'
 HTML += '<div id="dirBig" style="font-size:26px;font-weight:900;text-align:center;margin-top:6px">WAIT</div>'
 HTML += '<div id="smiStrong" style="display:none">SMI: WAIT</div>'
@@ -2787,14 +2836,20 @@ async function saveSimpleCfg(){
     fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({simple_target_pct:v.t??10,simple_target_pct_small:v.s??5,simple_sl_pct:v.sl??8})}); }
 }catch(e){} })();
 
-let _pendingManualPoc=null;
+let _pendingManualPoc=null; let _manualPocPostedKey=''; let _manualPocEditTs=0;
+function _mpKey(d){ return _istDate()+'|'+((d||latestData||{}).index||'')+'|'+((d||latestData||{}).selected_strike||0)+'|'+((d||latestData||{}).selected_exp||''); }
+function _mpMap(){ try{ return JSON.parse(localStorage.getItem('ot_manual_poc_map')||'{}'); }catch(e){ return {}; } }
+function _mpSaveMap(ce,pe){ try{ const m=_mpMap(); const k=_mpKey(); if(ce>0||pe>0) m[k]={ce:ce,pe:pe}; else delete m[k];
+  Object.keys(m).forEach(x=>{ if(!x.startsWith(_istDate()+'|')) delete m[x]; });
+  localStorage.setItem('ot_manual_poc_map',JSON.stringify(m)); }catch(e){} }
 function _istDate(){ try{ return new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Kolkata'}); }catch(e){ return ''; } }
 async function _postManualPoc(ce,pe,clear){
   try{ await fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(clear?{manual_poc_clear:true}:{manual_ce_poc:ce,manual_pe_poc:pe})}); }catch(e){}
 }
 async function saveManualPoc(){
   const ce=Number(document.getElementById('manualCePoc').value||0), pe=Number(document.getElementById('manualPePoc').value||0);
-  _pendingManualPoc=null;
+  _pendingManualPoc=null; _manualPocEditTs=Date.now(); _manualPocPostedKey=_mpKey()+'|'+ce+'|'+pe;
+  _mpSaveMap(ce,pe);
   try{ if(ce>0||pe>0) localStorage.setItem('ot_manual_poc',JSON.stringify({ce:ce,pe:pe,date:_istDate(),index:(latestData||{}).index||'',strike:(latestData||{}).selected_strike||0,exp:(latestData||{}).selected_exp||''}));
        else localStorage.removeItem('ot_manual_poc'); }catch(e){}
   await _postManualPoc(ce,pe,false);
@@ -2802,13 +2857,14 @@ async function saveManualPoc(){
 async function clearManualPoc(){
   _pendingManualPoc=null;
   document.getElementById('manualCePoc').value=''; document.getElementById('manualPePoc').value='';
+  _manualPocEditTs=Date.now(); _manualPocPostedKey=''; _mpSaveMap(0,0);
   try{ localStorage.removeItem('ot_manual_poc'); }catch(e){}
   await _postManualPoc(0,0,true);
 }
 (function(){ try{ const v=JSON.parse(localStorage.getItem('ot_manual_poc')||'null');
   if(v && v.date===_istDate() && (v.ce>0||v.pe>0)){ _pendingManualPoc=v;
-    document.getElementById('manualCePoc').value=v.ce>0?v.ce:''; document.getElementById('manualPePoc').value=v.pe>0?v.pe:''; }
-  else if(v) localStorage.removeItem('ot_manual_poc');
+    const m=_mpMap(); m[_istDate()+'|'+(v.index||'')+'|'+(v.strike||0)+'|'+(v.exp||'')]={ce:v.ce||0,pe:v.pe||0};
+    localStorage.setItem('ot_manual_poc_map',JSON.stringify(m)); }
 }catch(e){} })();
 function toggleTsChart(){
   showTs = !showTs;
@@ -2910,8 +2966,17 @@ async function toggleStopStart(){
     beep(330, 0.35);
     await fetch('/api/stop',{method:'POST'});
   } else {
+    const ce=Number(document.getElementById('manualCePoc').value||0), pe=Number(document.getElementById('manualPePoc').value||0);
+    const _mp=((latestData||{}).manual_poc)||{};
+    if(!((ce>0||_mp.ce>0)&&(pe>0||_mp.pe>0))){
+      alert('MANUAL POC REQUIRED: enter OptionStar CALL + PUT POC, click Set POC, then START');
+      const el=document.getElementById(ce>0||_mp.ce>0?'manualPePoc':'manualCePoc'); if(el){ el.focus(); el.scrollIntoView({behavior:'smooth',block:'center'}); }
+      return;
+    }
+    if(ce>0&&pe>0) await saveManualPoc();
     beep(880, 0.2);
-    await fetch('/api/start',{method:'POST'});
+    const r=await fetch('/api/start',{method:'POST'});
+    try{ const j=await r.json(); if(j&&j.ok===false&&j.error) alert(j.error); }catch(e){}
   }
 }
 """
@@ -3461,9 +3526,12 @@ HTML += """
     const _srCe=sr.ce||{},_srPe=sr.pe||{};
     srEl.innerText='SIMPLE 4-CHART: '+(sr.label||'WAIT')+' | CE STR '+(_srCe.str??0)+' TS '+(_srCe.ts??0)+' x'+(_srCe.ts_streak??0)+' Gamma '+(_srCe.gamma??0)+' | PE STR '+(_srPe.str??0)+' TS '+(_srPe.ts??0)+' x'+(_srPe.ts_streak??0)+' Gamma '+(_srPe.gamma??0)+' | Target '+(sr.target_pct_next??10)+'%'+(sr.range_bound?' (range)':'')+' | SL '+((sr.config||{}).sl_pct??8)+'% | TS>0 priority, dot optional';
     const _mp=d.manual_poc||ph.manual_poc||{};
-    if(_pendingManualPoc){ const _pv=_pendingManualPoc; _pendingManualPoc=null;
-      if((!_pv.strike||_pv.strike===d.selected_strike)&&(!_pv.index||_pv.index===d.index)&&(!_pv.exp||_pv.exp===d.selected_exp)) _postManualPoc(_pv.ce||0,_pv.pe||0,false);
-      else { try{ localStorage.removeItem('ot_manual_poc'); }catch(e){} } }
+    { const _saved=_mpMap()[_mpKey(d)];
+      if(_saved && (_saved.ce>0||_saved.pe>0) && ((_saved.ce>0&&!(_mp.ce>0))||(_saved.pe>0&&!(_mp.pe>0)))){
+        const _pk=_mpKey(d)+'|'+(_saved.ce||0)+'|'+(_saved.pe||0);
+        if(_manualPocPostedKey!==_pk){ _manualPocPostedKey=_pk; _postManualPoc(_saved.ce||0,_saved.pe||0,false); } }
+      else if((_mp.ce>0||_mp.pe>0) && !_saved){ _mpSaveMap(_mp.ce||0,_mp.pe||0); } }
+    if(Date.now()-_manualPocEditTs>10000)
     [['manualCePoc',_mp.ce],['manualPePoc',_mp.pe]].forEach(([id,v])=>{ const el=document.getElementById(id); if(el&&document.activeElement!==el) el.value=(v>0?v:''); });
     const _mpSt=document.getElementById('manualPocStatus');
     if(_mpSt) _mpSt.innerText=(_mp.ce>0||_mp.pe>0)?('MANUAL POC ON: CALL '+(_mp.ce>0?_mp.ce:'auto')+' / PUT '+(_mp.pe>0?_mp.pe:'auto')):'AUTO POC (blank = auto)';
