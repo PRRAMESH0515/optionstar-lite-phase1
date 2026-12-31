@@ -1618,7 +1618,7 @@ def _simple_series(bars, manual_poc=None):
     if len(str_vals)<len(bars): str_vals=[0.0]*(len(bars)-len(str_vals))+str_vals
     out=[]; sum_ce_pv=sum_ce_v=sum_pe_pv=sum_pe_v=0.0; ce_sm=pe_sm=0.0
     ce_bins={}; pe_bins={}; ce_poc=pe_poc=0.0; gamma_ema=None
-    ce_streak=pe_streak=0; ce_cross_age=999; pe_cross_age=999; crosses=[]; str_ema=None
+    ce_streak=pe_streak=0; ce_cross_age=999; pe_cross_age=999; crosses=[]; ce_str_ema=pe_str_ema=0.0
     ce_ts_prev=pe_ts_prev=None
     ce_ts_dot=pe_ts_dot=False
     ce_touch_age=pe_touch_age=999  # bars since low tested POC zone (bounce)
@@ -1686,24 +1686,34 @@ def _simple_series(bars, manual_poc=None):
         gamma_raw=max(-15.0,min(15.0,(ce_ts-pe_ts)/7.0))
         _ga=0.60 if i<60 else 0.35
         gamma_ema=_ga*gamma_raw+(1-_ga)*(gamma_ema or 0.0)
-        _str_raw=0.45*(max(-15.0,min(15.0,ce_dist))-max(-15.0,min(15.0,pe_dist)))+0.6*(ce_mom-pe_mom)  # capped, POC excluded
-        _sa=0.25 if i<60 else 0.18
-        str_ema=_sa*_str_raw+(1-_sa)*(str_ema or 0.0)
-        str_v=str_ema
-        # STR leg scale (31 Dec 13:53, Ramesh: STR not clear):
-        # OptionStar STR panel is -120..+60, PE ~+30 / CE ~-75
-        # morning, CE crosses 0 on spike to ~+20. Raw str_v ~+-11
-        # plotted autoscale with Gamma lines = unreadable. Scale
-        # legs asymmetric (negative side amplified, like screenshot):
-        # ce_str/pe_str display values; str_v/range_bound unchanged,
-        # STR still optional/display only, never a gate.
-        def _str_scale(v):
-            # positive leg caps ~+40, negative leg ~-95 (screenshot:
-            # PE +30/CE -75 morning, CE +20 after spike)
-            return round(40.0*math.tanh(v/7.0) if v>=0 else -95.0*math.tanh(-v/7.0),2)
-        ce_str_v=_str_scale(str_v); pe_str_v=_str_scale(-str_v)
+        # STR SLOW per-leg (31 Dec 14:32, Ramesh: still wrong).
+        # Screenshot 14:26 Sensex 81800: OptionStar STR is NOT a
+        # mirror/square wave - PE flat ~+30 all morning while CE
+        # drifts -20 -> -100, CE spike crosses 0 slowly to ~+40,
+        # PE falls to ~-90. Ours was mirror legs +-40/-95 square
+        # (fast EMA alpha .25/.18 + tanh(v/7) saturation).
+        # Fix: each leg independent (not mirror), target mainly
+        # asymmetric dominance ln(leg/other): dominant leg caps
+        # ~+35 (PE flat +30 morning), subordinate falls to ~-90
+        # (CE drift), + 20% log(price/VWAP) tilt so legs differ.
+        # Slow EMA alpha 0.05 (~20-bar lag) + rate cap 3 pts/min,
+        # seed 0. Spike cross therefore takes ~20 min, like
+        # OptionStar, not 1-3 bars. STR optional, never a gate.
+        def _str_target(px,other,vw):
+            if px<=0 or other<=0: return 0.0
+            _dom=math.log(px/other)
+            _dt=35.0*math.tanh(_dom/0.8) if _dom>=0 else -95.0*math.tanh(-_dom/1.2)
+            _lr=math.log(px/vw) if vw>0 else 0.0
+            _vt=40.0*math.tanh(_lr/0.15) if _lr>=0 else -100.0*math.tanh(-_lr/0.75)
+            return 0.8*_dt+0.2*_vt
+        def _str_step(prev,target):
+            return prev+max(-3.0,min(3.0,0.05*(target-prev)))
+        ce_str_ema=_str_step(ce_str_ema,_str_target(cc,pc,ce_vw))
+        pe_str_ema=_str_step(pe_str_ema,_str_target(pc,cc,pe_vw))
+        ce_str_v=round(ce_str_ema,2); pe_str_v=round(pe_str_ema,2)
+        str_v=round((ce_str_v-pe_str_v)/4.0,3)  # compat scale
         recent_crosses=sum(1 for x in crosses if i-x<30)
-        range_bound=bool(abs(str_v)<2.0 or recent_crosses>=3)
+        range_bound=bool(abs(ce_str_v-pe_str_v)<15.0 or recent_crosses>=3)
         # TS>0 priority gate; streak>=3 (continue dot) optional, shown only.
         # Aggressive acceptance (31 Dec 10:27): price > VWAP and > POC,
         # not extended >12% above VWAP (chasing expiry spikes at +14-29%
@@ -1756,7 +1766,7 @@ def _simple_series(bars, manual_poc=None):
             "pe_discounted":bool(_pe_poc_eff and pc<_pe_poc_eff),
             "ce_touch_age":ce_touch_age,"pe_touch_age":pe_touch_age,
             "ce_strong":ce_strong,"pe_strong":pe_strong,
-            "ce_str_ok":bool(str_v>0),"pe_str_ok":bool(str_v<0),  # STR info only, not a gate
+            "ce_str_ok":bool(ce_str_v>0),"pe_str_ok":bool(pe_str_v>0),  # STR info only, not a gate
             "poc_guard_ok":_pguard["ok"],"poc_missing":_pguard["missing"],
             "strong_dir":1 if ce_strong else (-1 if pe_strong else 0)})
     return out
@@ -2086,7 +2096,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
                         "sl_source":sl_source,"exit_reason":reason,
                         "target_px":round(target_px,2),"target_pct":target_pct})
                     pills.append({"t":ts,"txt":f"{tag} @ ₹{ex_px:.2f} ({pts:+.1f})","clr":"#16a34a" if pts>=0 else "#dc2626"})
-                markers.append({"idx":i,"px":round(ex_px,2),"lbl":f"✖ {pts:+.0f}","clr":"#eab308","above":True,"entry":entry_px,"sl":sl_px,"t":ts})
+                markers.append({"idx":i,"px":round(ex_px,2),"lbl":f"✖ {pts:+.0f}","clr":"#eab308","above":True,"leg":"ce" if active_dir==1 else "pe","other_px":round(other_px,2),"entry":entry_px,"sl":sl_px,"t":ts})
                 episode_lock_dir=active_dir; retest_since_exit=False; ts_reset_since_exit=False
                 active_dir=0; last_exit_idx=i; trade_trail=False; trail_active=False; step_trail_px=0.0
                 continue
@@ -2155,7 +2165,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
                     swing_low_px=swing_sl_px=0.0; retest_since_exit=False; ts_reset_since_exit=False
                     lbl="STRONG CE BUY" if want==1 else "STRONG PE BUY"
                     pills.append({"t":ts,"txt":f"▲ {lbl} ₹{entry_px:.2f} | {'Trail@' if trade_trail else 'Target '} {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source})","clr":"#059669" if want==1 else "#dc2626"})
-                    markers.append({"idx":i,"px":entry_px,"lbl":f"▲ {'CE' if want==1 else 'PE'} STRONG","clr":"#059669" if want==1 else "#dc2626","above":False,"entry":entry_px,"sl":sl_px,"t":ts})
+                    markers.append({"idx":i,"px":entry_px,"lbl":f"▲ {'CE' if want==1 else 'PE'} STRONG","clr":"#059669" if want==1 else "#dc2626","above":True,"leg":"ce" if want==1 else "pe","other_px":round(pc if want==1 else cc,2),"entry":entry_px,"sl":sl_px,"t":ts})
     last_b=bars[-1]; last_pt=series[-1] if series else {}
     open_pts=round((float(last_b["cc"]) if active_dir==1 else float(last_b["pc"]))-entry_px,2) if active_dir else 0.0
     if active_dir:
@@ -3388,7 +3398,17 @@ HTML += """
   let lastBx = -999, lastRow = 0;
   (d.sig.markers || new Array()).forEach(m => {
     if(m.idx < 0 || m.idx >= d.chart.length) return;
-    const x = toX(m.idx), y = toY(m.px);
+    // Label on OUTER side of its own leg (31 Dec 14:32: PE STRONG
+    // label sat on CE line). Entry leg is the upper line (price
+    // cross), old code placed label below the dot = onto the other
+    // leg near a cross. Use leg/other_px: if leg point is above
+    // other leg on screen, label goes above; else below. Leader
+    // line dot->label keeps association clear.
+    const _pt = d.chart[m.idx];
+    const _legPx = (m.leg && _pt[m.leg] > 0) ? _pt[m.leg] : m.px;
+    const _othPx = (m.other_px > 0) ? m.other_px : (m.leg === 'pe' ? _pt.ce : _pt.pe);
+    const x = toX(m.idx), y = toY(_legPx);
+    const above = _othPx > 0 ? (y <= toY(_othPx)) : !!m.above;
     ctx.fillStyle = m.clr;
     ctx.beginPath(); ctx.arc(x, y, 4.5, 0, Math.PI*2); ctx.fill();
     ctx.font = 'bold 9px sans-serif';
@@ -3398,7 +3418,9 @@ HTML += """
     else lastRow = 0;
     lastBx = bx;
     const offset = lastRow * 16;
-    const by = m.above ? Math.max(4, y - 20 - offset) : Math.min(h - 32, y + 7 + offset);
+    const by = above ? Math.max(4, y - 20 - offset) : Math.min(h - 32, y + 7 + offset);
+    ctx.strokeStyle = m.clr; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(bx + tw/2, above ? by + 14 : by); ctx.stroke();
     ctx.fillStyle = m.clr;
     ctx.fillRect(bx, by, tw, 14);
     ctx.fillStyle = '#ffffff';
