@@ -1498,9 +1498,10 @@ def _simple_series(bars, manual_poc=None):
     # compute_str_zero series may be shorter if bars filtered differently; align tail
     str_vals=[x["value"] for x in str_series]
     if len(str_vals)<len(bars): str_vals=[0.0]*(len(bars)-len(str_vals))+str_vals
-    out=[]; sum_ce_pv=sum_ce_v=sum_pe_pv=sum_pe_v=0.0; ce_sm=pe_sm=0.0; alpha=0.30
+    out=[]; sum_ce_pv=sum_ce_v=sum_pe_pv=sum_pe_v=0.0; ce_sm=pe_sm=0.0
     ce_bins={}; pe_bins={}; ce_poc=pe_poc=0.0; gamma_ema=None
     ce_streak=pe_streak=0; ce_cross_age=999; pe_cross_age=999; crosses=[]; str_ema=None
+    ce_touch_age=pe_touch_age=999  # bars since low tested POC zone (bounce)
     for i,b in enumerate(bars):
         cc,pc=float(b["cc"]),float(b["pc"]); co,po=float(b.get("co",cc) or cc),float(b.get("po",pc) or pc)
         ch,cl=float(b.get("ch",cc) or cc),float(b.get("cl",cc) or cc)
@@ -1508,26 +1509,7 @@ def _simple_series(bars, manual_poc=None):
         cv=max(float(b.get("cv",1) or 1),1.0); pv=max(float(b.get("pv",1) or 1),1.0)
         sum_ce_pv+=((ch+cl+cc)/3.0)*cv; sum_ce_v+=cv; ce_vw=sum_ce_pv/sum_ce_v
         sum_pe_pv+=((ph+pl+pc)/3.0)*pv; sum_pe_v+=pv; pe_vw=sum_pe_pv/sum_pe_v
-        # TS = VWAP-distance dominant + small momentum (31 Dec fix).
-        # Old momentum-dominant TS saturated +-100 and flipped in 1 bar
-        # on expiry (PE TS +88 at 10:12 while PE 258 < VWAP 271, -66 at
-        # 10:17, +77 at 10:19); OptionStar TS is smooth: PE TS stays
-        # negative below VWAP, turns >0 on reclaim (10:26-27 PE 270-284
-        # > VWAP 267/POC 262 = Aggressive Buy). Raw = 1.2xVWAP-dist%
-        # + 0.35x5-bar momentum% (capped) + 0.5xbody%; EMA alpha 0.30, seeded 0.
-        _ref=bars[max(0,i-5)]
-        ce_mom=max(-15.0,min(15.0,(cc/float(_ref["cc"])-1)*100.0)) if float(_ref["cc"]) else 0.0
-        pe_mom=max(-15.0,min(15.0,(pc/float(_ref["pc"])-1)*100.0)) if float(_ref["pc"]) else 0.0
-        ce_dist=((cc-ce_vw)/ce_vw*100.0) if ce_vw else 0.0
-        pe_dist=((pc-pe_vw)/pe_vw*100.0) if pe_vw else 0.0
-        ce_body=((cc-co)/co*100.0) if co else 0.0
-        pe_body=((pc-po)/po*100.0) if po else 0.0
-        ce_pct=0.8*ce_dist+0.6*ce_mom+0.5*ce_body  # circled POC-bounce: TS crosses on reclaim, not hours late
-        pe_pct=0.8*pe_dist+0.6*pe_mom+0.5*pe_body
-        ce_sm=alpha*ce_pct+(1-alpha)*ce_sm  # seed 0: first expiry bar must not poison EMA
-        pe_sm=alpha*pe_pct+(1-alpha)*pe_sm
-        ce_ts=100.0*math.tanh(ce_sm*0.18); pe_ts=100.0*math.tanh(pe_sm*0.18)
-        # developing POC (hybrid bins + hysteresis), incremental
+        # developing POC first: TS uses POC distance (morning bounce)
         for leg,bins in (("ce",ce_bins),("pe",pe_bins)):
             contrib,_v=_bar_profile_bins(b,leg)
             for px,v in contrib.items(): bins[px]=bins.get(px,0.0)+v
@@ -1537,6 +1519,35 @@ def _simple_series(bars, manual_poc=None):
         if pe_bins:
             ch_bin,ch_sc,pe_sc=_poc_challenger(pe_bins)
             if pe_poc==0 or ch_bin==pe_poc or ch_sc>pe_sc.get(pe_poc,0)*1.25: pe_poc=ch_bin
+        _ce_poc_eff=_mpoc["ce"] or ce_poc; _pe_poc_eff=_mpoc["pe"] or pe_poc
+        # POC-bounce touch: low came into POC zone (<=POC+4%)
+        ce_touch_age=0 if (_ce_poc_eff and cl<=_ce_poc_eff*1.04) else ce_touch_age+1
+        pe_touch_age=0 if (_pe_poc_eff and pl<=_pe_poc_eff*1.04) else pe_touch_age+1
+        # TS early-cross fix (31 Dec morning/09:54 missed): session VWAP
+        # is anchored to expiry open spike (Sensex PE open 343, VWAP ~290
+        # all morning) so VWAP-distance kept PE TS negative through the
+        # POC bounce; TS crossed only ~09:35/09:59 when price already
+        # >POC+10% extended -> strong never fired. OptionStar TS crosses
+        # on POC reclaim + momentum. Raw now: 0.45xVWAP-dist + 0.85x
+        # momentum (3/5-bar blend) + 0.45xPOC-dist (capped +-10) +
+        # 0.5xbody; EMA alpha 0.50 first hour (early cross), 0.30 later.
+        _ref=bars[max(0,i-5)]; _ref3=bars[max(0,i-3)]
+        def _mom(px,ref,key):
+            return max(-15.0,min(15.0,(px/float(ref[key])-1)*100.0)) if float(ref[key]) else 0.0
+        ce_mom=0.6*_mom(cc,_ref,"cc")+0.4*_mom(cc,_ref3,"cc")
+        pe_mom=0.6*_mom(pc,_ref,"pc")+0.4*_mom(pc,_ref3,"pc")
+        ce_dist=((cc-ce_vw)/ce_vw*100.0) if ce_vw else 0.0
+        pe_dist=((pc-pe_vw)/pe_vw*100.0) if pe_vw else 0.0
+        ce_pocd=max(-10.0,min(10.0,(cc-_ce_poc_eff)/_ce_poc_eff*100.0)) if _ce_poc_eff else 0.0
+        pe_pocd=max(-10.0,min(10.0,(pc-_pe_poc_eff)/_pe_poc_eff*100.0)) if _pe_poc_eff else 0.0
+        ce_body=((cc-co)/co*100.0) if co else 0.0
+        pe_body=((pc-po)/po*100.0) if po else 0.0
+        ce_pct=0.45*ce_dist+0.85*ce_mom+0.45*ce_pocd+0.5*ce_body
+        pe_pct=0.45*pe_dist+0.85*pe_mom+0.45*pe_pocd+0.5*pe_body
+        alpha=0.50 if i<60 else 0.30
+        ce_sm=alpha*ce_pct+(1-alpha)*ce_sm  # seed 0: first expiry bar must not poison EMA
+        pe_sm=alpha*pe_pct+(1-alpha)*pe_sm
+        ce_ts=100.0*math.tanh(ce_sm*0.18); pe_ts=100.0*math.tanh(pe_sm*0.18)
         ce_streak=ce_streak+1 if ce_ts>0 else 0
         pe_streak=pe_streak+1 if pe_ts>0 else 0
         prev=bars[i-1] if i else b
@@ -1545,9 +1556,11 @@ def _simple_series(bars, manual_poc=None):
         if i and float(prev["pc"])<=float(prev["cc"]) and pc>cc: pe_cross_age=0; crosses.append(i)
         else: pe_cross_age+=1
         gamma_raw=max(-15.0,min(15.0,(ce_ts-pe_ts)/7.0))
-        gamma_ema=0.35*gamma_raw+0.65*(gamma_ema or 0.0)
-        _str_raw=0.8*(ce_dist-pe_dist)+0.6*(ce_mom-pe_mom)
-        str_ema=0.30*_str_raw+0.70*(str_ema or 0.0)
+        _ga=0.60 if i<60 else 0.35
+        gamma_ema=_ga*gamma_raw+(1-_ga)*(gamma_ema or 0.0)
+        _str_raw=0.45*(ce_dist-pe_dist)+0.85*(ce_mom-pe_mom)+0.45*(ce_pocd-pe_pocd)
+        _sa=0.55 if i<60 else 0.30
+        str_ema=_sa*_str_raw+(1-_sa)*(str_ema or 0.0)
         str_v=str_ema
         recent_crosses=sum(1 for x in crosses if i-x<30)
         range_bound=bool(abs(str_v)<2.0 or recent_crosses>=3)
@@ -1557,15 +1570,22 @@ def _simple_series(bars, manual_poc=None):
         # above VWAP wasted all 3 trades before 10:27). Candle: green OR
         # close above prev close (red-candle flicker broke strong state).
         _prev_cc=float(prev["cc"]); _prev_pc=float(prev["pc"])
-        _ce_poc_eff=_mpoc["ce"] or ce_poc; _pe_poc_eff=_mpoc["pe"] or pe_poc
-        # Not late/extended (31 Dec 12:06 PE 294 vs VWAP270/POC262):
-        # cap 8% above VWAP and 10% above POC (was 12% VWAP only, so
-        # flicker re-transition chased extended price). Morning circled
-        # entries near POC/VWAP reclaim pass easily.
+        # Two acceptance paths, both TS>0 priority:
+        # A) Normal: >=99% VWAP, >POC, cap 8% VWAP / 10% POC (no late
+        #    chase, 31 Dec 12:06 PE294 vs VWAP270/POC262 blocked).
+        # B) POC bounce (morning/09:54): low tested POC zone within
+        #    10 bars, price reclaimed >POC, VWAP gate relaxed to 92%
+        #    (open-spike VWAP distortion), cap POC+18% - entry is at
+        #    reclaim near POC, not extended chase (no recent touch =
+        #    path B closed, so 12:06-style chase stays blocked).
+        ce_bounce=bool(ce_touch_age<=10 and cc>_ce_poc_eff and cc>=ce_vw*0.92 and cc<=_ce_poc_eff*1.18)
+        pe_bounce=bool(pe_touch_age<=10 and pc>_pe_poc_eff and pc>=pe_vw*0.92 and pc<=_pe_poc_eff*1.18)
         ce_strong=bool(str_v>0 and ce_ts>0 and ce_ts>pe_ts and cc>pc and gamma_ema>0
-                       and cc>=ce_vw*0.99 and cc>_ce_poc_eff and cc<=ce_vw*1.08 and cc<=_ce_poc_eff*1.10 and (cc>=co or cc>_prev_cc))
+                       and ((cc>=ce_vw*0.99 and cc>_ce_poc_eff and cc<=ce_vw*1.08 and cc<=_ce_poc_eff*1.10) or ce_bounce)
+                       and (cc>=co or cc>_prev_cc))
         pe_strong=bool(str_v<0 and pe_ts>0 and pe_ts>ce_ts and pc>cc and gamma_ema<0
-                       and pc>=pe_vw*0.99 and pc>_pe_poc_eff and pc<=pe_vw*1.08 and pc<=_pe_poc_eff*1.10 and (pc>=po or pc>_prev_pc))
+                       and ((pc>=pe_vw*0.99 and pc>_pe_poc_eff and pc<=pe_vw*1.08 and pc<=_pe_poc_eff*1.10) or pe_bounce)
+                       and (pc>=po or pc>_prev_pc))
         # both cannot be strong (price/gamma opposite); keep stronger TS if data glitch
         if ce_strong and pe_strong:
             if ce_ts>=pe_ts: pe_strong=False
@@ -1582,6 +1602,8 @@ def _simple_series(bars, manual_poc=None):
             "ce_extended":bool(ce_vw and (cc>ce_vw*1.08 or cc>_ce_poc_eff*1.10)),"pe_extended":bool(pe_vw and (pc>pe_vw*1.08 or pc>_pe_poc_eff*1.10)),
             "ce_vwap":round(ce_vw,2),"pe_vwap":round(pe_vw,2),
             "range_bound":range_bound,"recent_crosses":recent_crosses,
+            "ce_bounce":ce_bounce,"pe_bounce":pe_bounce,
+            "ce_touch_age":ce_touch_age,"pe_touch_age":pe_touch_age,
             "ce_strong":ce_strong,"pe_strong":pe_strong,
             "strong_dir":1 if ce_strong else (-1 if pe_strong else 0)})
     return out
@@ -1844,7 +1866,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         b["ce_str"]=pt["ce_str"]; b["pe_str"]=pt["pe_str"]
         b["gamma_ce"]=pt["gamma_ce"]; b["gamma_pe"]=pt["gamma_pe"]
         confirmed=i<last_idx
-        sess_ok=(9*60+16)<=mins<=(15*60+14)  # circled morning entries from 09:16
+        sess_ok=(9*60+15)<=mins<=(15*60+14)  # session start 09:15 (morning entry)
         eod=mins>=(15*60+15)
         # --- exit first (so re-entry same bar impossible) ---
         if active_dir!=0 and confirmed:
@@ -1919,7 +1941,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
             # Fresh onset only: enter within 3 bars of strong onset, or
             # on POC/VWAP retest re-entry. Flicker re-transition at an
             # extended price hours into same episode = no late chase.
-            _fresh=(i-strong_onset_idx<=3)
+            _fresh=(i-strong_onset_idx<=5)  # onset may precede cooldown/budget release
             _retest_entry=bool(episode_lock_dir==pt["strong_dir"] and retest_since_exit)
             want=pt["strong_dir"] if ((pt["strong_dir"]!=prev_dir or _at_start) and (_fresh or _retest_entry or _at_start)) else 0
             if want!=0 and want==episode_lock_dir and not retest_since_exit: want=0
