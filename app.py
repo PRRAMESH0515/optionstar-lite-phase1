@@ -1609,6 +1609,8 @@ def _simple_series(bars, manual_poc=None):
     out=[]; sum_ce_pv=sum_ce_v=sum_pe_pv=sum_pe_v=0.0; ce_sm=pe_sm=0.0
     ce_bins={}; pe_bins={}; ce_poc=pe_poc=0.0; gamma_ema=None
     ce_streak=pe_streak=0; ce_cross_age=999; pe_cross_age=999; crosses=[]; str_ema=None
+    ce_ef=ce_es=pe_ef=pe_es=None; ce_sm1=pe_sm1=None; ce_ts_prev=pe_ts_prev=None
+    ce_dot_armed=pe_dot_armed=True; ce_ts_dot=pe_ts_dot=False
     ce_touch_age=pe_touch_age=999  # bars since low tested POC zone (bounce)
     for i,b in enumerate(bars):
         cc,pc=float(b["cc"]),float(b["pc"]); co,po=float(b.get("co",cc) or cc),float(b.get("po",pc) or pc)
@@ -1631,45 +1633,69 @@ def _simple_series(bars, manual_poc=None):
         # POC-bounce touch: low came into POC zone (<=POC+4%)
         ce_touch_age=0 if (_ce_poc_eff and cl<=_ce_poc_eff*1.04) else ce_touch_age+1
         pe_touch_age=0 if (_pe_poc_eff and pl<=_pe_poc_eff*1.04) else pe_touch_age+1
-        # TS early-cross fix (31 Dec morning/09:54 missed): session VWAP
-        # is anchored to expiry open spike (Sensex PE open 343, VWAP ~290
-        # all morning) so VWAP-distance kept PE TS negative through the
-        # POC bounce; TS crossed only ~09:35/09:59 when price already
-        # >POC+10% extended -> strong never fired. OptionStar TS crosses
-        # on POC reclaim + momentum. Raw now: 0.45xVWAP-dist + 0.85x
-        # momentum (3/5-bar blend) + 0.45xPOC-dist (capped +-10) +
-        # 0.5xbody; EMA alpha 0.50 first hour (early cross), 0.30 later.
-        _ref=bars[max(0,i-5)]; _ref3=bars[max(0,i-3)]
-        def _mom(px,ref,key):
-            return max(-15.0,min(15.0,(px/float(ref[key])-1)*100.0)) if float(ref[key]) else 0.0
-        ce_mom=0.6*_mom(cc,_ref,"cc")+0.4*_mom(cc,_ref3,"cc")
-        pe_mom=0.6*_mom(pc,_ref,"pc")+0.4*_mom(pc,_ref3,"pc")
-        ce_dist=((cc-ce_vw)/ce_vw*100.0) if ce_vw else 0.0
-        pe_dist=((pc-pe_vw)/pe_vw*100.0) if pe_vw else 0.0
-        ce_pocd=max(-10.0,min(10.0,(cc-_ce_poc_eff)/_ce_poc_eff*100.0)) if _ce_poc_eff else 0.0
-        pe_pocd=max(-10.0,min(10.0,(pc-_pe_poc_eff)/_pe_poc_eff*100.0)) if _pe_poc_eff else 0.0
-        ce_body=((cc-co)/co*100.0) if co else 0.0
-        pe_body=((pc-po)/po*100.0) if po else 0.0
-        # POC excluded from TS (alert only; stale manual POC must not
-        # distort signal). Momentum carries the POC-bounce reclaim.
-        ce_pct=0.45*ce_dist+1.0*ce_mom+0.5*ce_body
-        pe_pct=0.45*pe_dist+1.0*pe_mom+0.5*pe_body
-        alpha=0.50 if i<60 else 0.30
-        ce_sm=alpha*ce_pct+(1-alpha)*ce_sm  # seed 0: first expiry bar must not poison EMA
-        pe_sm=alpha*pe_pct+(1-alpha)*pe_sm
-        ce_ts=100.0*math.tanh(ce_sm*0.18); pe_ts=100.0*math.tanh(pe_sm*0.18)
+        # TS v2 (31 Dec 13:45, Ramesh: TS chart wrong, too many
+        # triggers). Diagnosis vs OptionStar screenshot: OptionStar
+        # TS is a SMOOTH, SLOW dominance oscillator - PE pinned ~+95
+        # / CE ~-100 while PE>>CE all morning, S-curve transition
+        # only when CE spiked through PE ~12:55, CE cross-down dot
+        # ~13:38 on reversal; dots sparse. Ours was a square wave:
+        # raw=0.45*VWAPdist% + 1.0*momentum% (cap15) + 0.5*body%,
+        # EMA alpha .5/.3, tanh(sm*.18) -> any 10% option move
+        # saturated +-100 and 1-min noise flipped sign, so every
+        # exit re-armed on a TS flicker (18 trades).
+        # Fix: bounded inputs only. Dominance = tanh(ln(CE/PE)/0.85)
+        # (leg-vs-leg, why PE TS stays +ve while PE< VWAP but PE>>CE);
+        # own-trend = tanh((0.9*PPO + 0.35*dev-vs-EMA30 + 0.3*mom15
+        # capped +-10)/10). Target = 85*dominance + 25*own (PE mirror
+        # dominance), double-EMA smoothed (alpha .28/.20, slower
+        # after first hour .22/.16) and rate-limited to 12 pts/min
+        # so transitions are S-curves, never vertical flips.
+        def _cap(v,lim=10.0): return max(-lim,min(lim,v))
+        if ce_ef is None:
+            ce_ef=ce_es=cc; pe_ef=pe_es=pc
+        ce_ef+=0.16*(cc-ce_ef); ce_es+=0.065*(cc-ce_es)
+        pe_ef+=0.16*(pc-pe_ef); pe_es+=0.065*(pc-pe_es)
+        _ref15=bars[max(0,i-15)]
+        def _own(px,ef,es,ref,key):
+            ppo=_cap((ef/es-1)*100.0) if es else 0.0
+            dev=_cap((px/es-1)*100.0) if es else 0.0
+            mom=_cap((px/float(ref[key])-1)*100.0) if float(ref[key]) else 0.0
+            return math.tanh((0.9*ppo+0.35*dev+0.3*mom)/10.0)
+        _dom=math.tanh(math.log(cc/pc)/0.85) if cc>0 and pc>0 else 0.0
+        ce_target=max(-100.0,min(100.0,70.0*_dom+35.0*_own(cc,ce_ef,ce_es,_ref15,"cc")))
+        pe_target=max(-100.0,min(100.0,-70.0*_dom+35.0*_own(pc,pe_ef,pe_es,_ref15,"pc")))
+        _a1=0.28 if i<60 else 0.22; _a2=0.20 if i<60 else 0.16
+        if ce_sm1 is None:  # seed near dominance, not 0 (no fake early cross)
+            ce_sm1=ce_sm=0.35*ce_target; pe_sm1=pe_sm=0.35*pe_target
+        ce_sm1+=_a1*(ce_target-ce_sm1); pe_sm1+=_a1*(pe_target-pe_sm1)
+        ce_sm+=_a2*(ce_sm1-ce_sm); pe_sm+=_a2*(pe_sm1-pe_sm)
+        def _rate(new,prev):
+            if prev is None: return new
+            return prev+max(-12.0,min(12.0,new-prev))
+        ce_ts=_rate(max(-100.0,min(100.0,ce_sm)),ce_ts_prev)
+        pe_ts=_rate(max(-100.0,min(100.0,pe_sm)),pe_ts_prev)
+        # Confirmed zero-cross dots (OptionStar dots are sparse):
+        # dot only when TS crosses 0 AND reaches +10; re-arm only
+        # after TS falls below -10 (hysteresis, no zero-flicker dots).
+        ce_ts_dot=bool(ce_dot_armed and ce_ts>=10.0 and (ce_ts_prev is None or ce_ts_prev<10.0))
+        pe_ts_dot=bool(pe_dot_armed and pe_ts>=10.0 and (pe_ts_prev is None or pe_ts_prev<10.0))
+        if ce_ts_dot: ce_dot_armed=False
+        if pe_ts_dot: pe_dot_armed=False
+        if ce_ts<=-10.0: ce_dot_armed=True
+        if pe_ts<=-10.0: pe_dot_armed=True
+        ce_ts_prev,pe_ts_prev=ce_ts,pe_ts
         ce_streak=ce_streak+1 if ce_ts>0 else 0
         pe_streak=pe_streak+1 if pe_ts>0 else 0
-        prev=bars[i-1] if i else b
-        if i and float(prev["cc"])<=float(prev["pc"]) and cc>pc: ce_cross_age=0; crosses.append(i)
-        else: ce_cross_age+=1
-        if i and float(prev["pc"])<=float(prev["cc"]) and pc>cc: pe_cross_age=0; crosses.append(i)
-        else: pe_cross_age+=1
+        ce_dist=((cc-ce_vw)/ce_vw*100.0) if ce_vw else 0.0
+        pe_dist=((pc-pe_vw)/pe_vw*100.0) if pe_vw else 0.0
+        _r5=bars[max(0,i-5)]
+        ce_mom=max(-15.0,min(15.0,(cc/float(_r5["cc"])-1)*100.0)) if float(_r5["cc"]) else 0.0
+        pe_mom=max(-15.0,min(15.0,(pc/float(_r5["pc"])-1)*100.0)) if float(_r5["pc"]) else 0.0
         gamma_raw=max(-15.0,min(15.0,(ce_ts-pe_ts)/7.0))
         _ga=0.60 if i<60 else 0.35
         gamma_ema=_ga*gamma_raw+(1-_ga)*(gamma_ema or 0.0)
-        _str_raw=0.45*(ce_dist-pe_dist)+1.0*(ce_mom-pe_mom)  # POC alert-only, excluded
-        _sa=0.55 if i<60 else 0.30
+        _str_raw=0.45*(max(-15.0,min(15.0,ce_dist))-max(-15.0,min(15.0,pe_dist)))+0.6*(ce_mom-pe_mom)  # capped, POC excluded
+        _sa=0.25 if i<60 else 0.18
         str_ema=_sa*_str_raw+(1-_sa)*(str_ema or 0.0)
         str_v=str_ema
         recent_crosses=sum(1 for x in crosses if i-x<30)
@@ -1679,6 +1705,11 @@ def _simple_series(bars, manual_poc=None):
         # not extended >12% above VWAP (chasing expiry spikes at +14-29%
         # above VWAP wasted all 3 trades before 10:27). Candle: green OR
         # close above prev close (red-candle flicker broke strong state).
+        prev=bars[i-1] if i else b
+        if i and float(prev["cc"])<=float(prev["pc"]) and cc>pc: ce_cross_age=0; crosses.append(i)
+        else: ce_cross_age+=1
+        if i and float(prev["pc"])<=float(prev["cc"]) and pc>cc: pe_cross_age=0; crosses.append(i)
+        else: pe_cross_age+=1
         _prev_cc=float(prev["cc"]); _prev_pc=float(prev["pc"])
         # Two acceptance paths, both TS>0 priority:
         # A) Normal: >=99% VWAP, >POC, cap 8% VWAP / 10% POC (no late
@@ -1703,7 +1734,7 @@ def _simple_series(bars, manual_poc=None):
         out.append({"t":str(b.get("t","")),"ce_ts":round(ce_ts,2),"pe_ts":round(pe_ts,2),
             "ce_str":round(str_v,3),"pe_str":round(-str_v,3),"str_zero":round(str_v,3),
             "gamma_ce":round(gamma_ema,3),"gamma_pe":round(-gamma_ema,3),
-            "ce_ts_streak":ce_streak,"pe_ts_streak":pe_streak,
+            "ce_ts_streak":ce_streak,"pe_ts_streak":pe_streak,"ce_ts_dot":ce_ts_dot,"pe_ts_dot":pe_ts_dot,
             "ce_cross_age":ce_cross_age,"pe_cross_age":pe_cross_age,
             "ce_poc":round(_ce_poc_eff,2),"pe_poc":round(_pe_poc_eff,2),
             "ce_poc_auto":round(ce_poc,2),"pe_poc_auto":round(pe_poc,2),
@@ -1979,8 +2010,8 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
     swing_low_px=swing_sl_px=0.0
     pills=[]; markers=[]; closed=[]
     ce_l_h=[]; pe_l_h=[]
-    episode_lock_dir=0  # after exit, same-dir re-entry after TS<=0 reset OR POC/VWAP retest
-    retest_since_exit=False; strong_onset_idx=-100; strong_onset_dir=0
+    episode_lock_dir=0  # after exit, same-dir re-entry only after TS momentum reset (<+20) then re-cross +35, or TS<=-10 full reset
+    retest_since_exit=False; ts_reset_since_exit=False; strong_onset_idx=-100; strong_onset_dir=0
     last_idx=len(bars)-1
     for i,b in enumerate(bars):
         ts=str(b["t"]); mins=int(ts[:2])*60+int(ts[3:5])
@@ -1988,7 +2019,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
         cl,pl=float(b.get("cl",cc) or cc),float(b.get("pl",pc) or pc)
         ce_l_h.append(cl); pe_l_h.append(pl)
         pt=series[i]
-        b["ce_ts"]=pt["ce_ts"]; b["pe_ts"]=pt["pe_ts"]
+        b["ce_ts"]=pt["ce_ts"]; b["pe_ts"]=pt["pe_ts"]; b["ce_ts_dot"]=pt.get("ce_ts_dot",False); b["pe_ts_dot"]=pt.get("pe_ts_dot",False)
         b["ce_str"]=pt["ce_str"]; b["pe_str"]=pt["pe_str"]
         b["gamma_ce"]=pt["gamma_ce"]; b["gamma_pe"]=pt["gamma_pe"]
         confirmed=i<last_idx
@@ -2026,15 +2057,20 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
                         "target_px":round(target_px,2),"target_pct":target_pct})
                     pills.append({"t":ts,"txt":f"{tag} @ ₹{ex_px:.2f} ({pts:+.1f})","clr":"#16a34a" if pts>=0 else "#dc2626"})
                 markers.append({"idx":i,"px":round(ex_px,2),"lbl":f"✖ {pts:+.0f}","clr":"#eab308","above":True,"entry":entry_px,"sl":sl_px,"t":ts})
-                episode_lock_dir=active_dir; retest_since_exit=False
+                episode_lock_dir=active_dir; retest_since_exit=False; ts_reset_since_exit=False
                 active_dir=0; last_exit_idx=i
                 continue
-        # episode reset: TS of locked direction back <=0
-        if episode_lock_dir==1 and pt.get("ce_ts",0)<=0: episode_lock_dir=0
-        if episode_lock_dir==-1 and pt.get("pe_ts",0)<=0: episode_lock_dir=0
-        # retest since exit: held-leg price came back near POC/VWAP
-        if episode_lock_dir==1 and pt.get("ce_vwap") and cc<=pt["ce_vwap"]*1.03: retest_since_exit=True
-        if episode_lock_dir==-1 and pt.get("pe_vwap") and pc<=pt["pe_vwap"]*1.03: retest_since_exit=True
+        # Episode re-arm (31 Dec TS fix): old reset on TS<=0 flicker
+        # + price<=VWAP*1.03 retest (true almost all morning for PE)
+        # re-entered the SAME episode after every target/SL = 18
+        # trades. Now: full reset only TS<=-10; otherwise same-dir
+        # re-entry needs TS momentum reset below +20 since exit and
+        # a fresh re-cross up through +35 (new leg of the move).
+        _lock_ts=pt.get("ce_ts",0) if episode_lock_dir==1 else (pt.get("pe_ts",0) if episode_lock_dir==-1 else 0)
+        if episode_lock_dir!=0 and _lock_ts<20.0: ts_reset_since_exit=True
+        if episode_lock_dir!=0 and _lock_ts<=-10.0:
+            episode_lock_dir=0; ts_reset_since_exit=False
+        retest_since_exit=ts_reset_since_exit  # compat name
         if pt["strong_dir"]!=0 and pt["strong_dir"]!=strong_onset_dir:
             strong_onset_dir=pt["strong_dir"]; strong_onset_idx=i
         elif pt["strong_dir"]==0:
@@ -2043,7 +2079,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
         # Full-day simulation for history. Phase = replay (before
         # start_hm) or live (from start_hm); each phase has its own
         # budget, so replay history never eats the live budget.
-        if active_dir==0 and confirmed and sess_ok and i-last_exit_idx>=2:  # 2-bar cooldown (was 5, missed re-entries)
+        if active_dir==0 and confirmed and sess_ok and i>=3 and i-last_exit_idx>=5:  # 5-bar cooldown + no 09:15 open-spike entry
             _replay_phase = mins<st_mins
             _phase_closed=[t for t in closed if bool(t.get("replay"))==_replay_phase]
             _phase_trades=replay_trades if _replay_phase else trades_cnt
@@ -2056,15 +2092,21 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
             # live: count cap + 2-loss + -2500 risk separate.
             risk_ok=(_max_phase==0 or _phase_trades<_max_phase) and (_replay_phase or (consec<2 and sum(t["rs"] for t in _phase_closed)>-2500))
             prev_dir=series[i-1]["strong_dir"] if i else 0
-            _at_start = (i==0 or (int(str(bars[i-1]["t"])[:2])*60+int(str(bars[i-1]["t"])[3:5]))<st_mins)
+            _at_start = (i<=3 or (int(str(bars[i-1]["t"])[:2])*60+int(str(bars[i-1]["t"])[3:5]))<st_mins)  # held-from-open strong enters at 09:18, not open spike
             # Fresh onset only: enter within 3 bars of strong onset, or
             # on POC/VWAP retest re-entry. Flicker re-transition at an
             # extended price hours into same episode = no late chase.
             _fresh=(i-strong_onset_idx<=5)  # onset may precede cooldown/budget release
-            _retest_entry=bool(episode_lock_dir==pt["strong_dir"] and retest_since_exit)
-            want=pt["strong_dir"] if ((pt["strong_dir"]!=prev_dir or _at_start) and (_fresh or _retest_entry or _at_start)) else 0
+            _dir_ts=pt.get("ce_ts",0) if pt["strong_dir"]==1 else pt.get("pe_ts",0)
+            _prev_dir_ts=(series[i-1].get("ce_ts",0) if pt["strong_dir"]==1 else series[i-1].get("pe_ts",0)) if i else 0
+            # same-episode re-entry: TS reset <+20 since exit, now
+            # re-crossing +35 upward (strong_dir may never have left)
+            _retest_entry=bool(episode_lock_dir==pt["strong_dir"] and ts_reset_since_exit
+                               and _dir_ts>=35.0 and _prev_dir_ts<35.0)
+            want=pt["strong_dir"] if ((pt["strong_dir"]!=prev_dir or _at_start or _retest_entry) and (_fresh or _retest_entry or _at_start)) else 0
             if _guard_blocked: want=0  # wrong-strike parity only; POC never blocks
-            if want!=0 and want==episode_lock_dir and not retest_since_exit: want=0
+            if want!=0 and _dir_ts<10.0: want=0  # confirmed TS (dot level +10), not zero flicker
+            if want!=0 and want==episode_lock_dir and not _retest_entry: want=0
             if risk_ok and want!=0:
                 target_pct=_cfg["target_pct_small"] if (pt["range_bound"] or _phase_trades>=1) else _cfg["target_pct"]
                 if want==1:
@@ -2077,7 +2119,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
                     if _replay_phase: replay_trades+=1
                     else: trades_cnt+=1
                     peak_px=entry_px; entry_t=ts; entry_idx=i; entry_mins=mins
-                    swing_low_px=swing_sl_px=0.0; retest_since_exit=False
+                    swing_low_px=swing_sl_px=0.0; retest_since_exit=False; ts_reset_since_exit=False
                     lbl="STRONG CE BUY" if want==1 else "STRONG PE BUY"
                     pills.append({"t":ts,"txt":f"▲ {lbl} ₹{entry_px:.2f} | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source})","clr":"#059669" if want==1 else "#dc2626"})
                     markers.append({"idx":i,"px":entry_px,"lbl":f"▲ {'CE' if want==1 else 'PE'} STRONG","clr":"#059669" if want==1 else "#dc2626","above":False,"entry":entry_px,"sl":sl_px,"t":ts})
@@ -2415,7 +2457,7 @@ def refresh_bars_and_signals():
         "t": b["t"],
         "co": round(b["co"], 2), "ch": round(b["ch"], 2), "cl": round(b["cl"], 2), "ce": round(b["cc"], 2),
         "po": round(b["po"], 2), "ph": round(b["ph"], 2), "pl": round(b["pl"], 2), "pe": round(b["pc"], 2),
-        "ce_ts": b.get("ce_ts", 0.0), "pe_ts": b.get("pe_ts", 0.0),
+        "ce_ts": b.get("ce_ts", 0.0), "pe_ts": b.get("pe_ts", 0.0), "ce_ts_dot": bool(b.get("ce_ts_dot")), "pe_ts_dot": bool(b.get("pe_ts_dot")),
         "ce_str": b.get("ce_str",0.0), "pe_str": b.get("pe_str",0.0),
         "gamma_ce": b.get("gamma_ce",0.0), "gamma_pe": b.get("gamma_pe",0.0),
         "cv": b.get("cv",0), "pv": b.get("pv",0)
@@ -3398,11 +3440,11 @@ function drawTs(d){
     const prevC = d.chart[i-1].ce_ts || 0, curC = d.chart[i].ce_ts || 0;
     const prevP = d.chart[i-1].pe_ts || 0, curP = d.chart[i].pe_ts || 0;
     const x = toX(i);
-    if(prevC <= 0 && curC > 0){
+    if(d.chart[i].ce_ts_dot || (d.chart[i].ce_ts_dot === undefined && prevC <= 0 && curC > 0)){
       ctx.fillStyle = '#00d291'; ctx.beginPath(); ctx.arc(x, y0, 4, 0, Math.PI*2); ctx.fill();
       ctx.fillText('CE', x - 6, y0 - 7);
     }
-    if(prevP <= 0 && curP > 0){
+    if(d.chart[i].pe_ts_dot || (d.chart[i].pe_ts_dot === undefined && prevP <= 0 && curP > 0)){
       ctx.fillStyle = '#f54150'; ctx.beginPath(); ctx.arc(x, y0, 4, 0, Math.PI*2); ctx.fill();
       ctx.fillText('PE', x - 6, y0 + 14);
     }
