@@ -73,7 +73,9 @@ state = {
     "chart": list(),
     "pnl": {
         "net_pts": 0.0, "net_rs": 0.0, "wins": 0, "losses": 0,
-        "open_pts": 0.0, "open_rs": 0.0, "history": list()
+        "open_pts": 0.0, "open_rs": 0.0, "history": list(),
+        "live_history": list(), "live_net_rs": 0.0, "live_trades": 0,
+        "history_trades": 0, "history_from": "09:15", "live_from": "09:15"
     },
     "sig": {
         "status": "🛑 STOPPED · CLICK START TO BEGIN", "bg": "#991b1b", "dir": 0, "trades": 0,
@@ -1779,6 +1781,14 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
       Gamma change against held leg 2 confirmed bars, or 15:15 EOD.
     Risk: max 3, stop 2 consecutive losses, -2500. One position.
     Old ORB/SMI/VWAP-break entries/exits removed from trade logic.
+
+    HISTORY (31 Dec): simulation ALWAYS runs full day from 09:15 so the
+    ledger table shows every previous trade after restart / Reset /
+    strike switch (replay rows marked replay=True). Entries before
+    start_hm are replay-only: they do NOT consume the live 3-trade /
+    2-loss / -2500 budget (live counters start at start_hm), so
+    showing history never blocks the live signal. Replay phase has
+    its own max-3/2-loss budget so morning history is realistic.
     """
     if not bars:
         return state["sig"], state["pnl"]
@@ -1788,7 +1798,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         series=[{"strong_dir":0,"ce_ts":0,"pe_ts":0,"gamma_ce":0,"gamma_pe":0,"range_bound":True,"ce_vwap":0,"pe_vwap":0}]*(len(bars)-len(series))+series
     st_hm=state.get("start_hm","09:15")
     st_mins=(int(st_hm[:2])*60+int(st_hm[3:5])) if len(st_hm)==5 else 0
-    active_dir=0; trades_cnt=0; last_exit_idx=-100; last_exit_reason=""
+    active_dir=0; trades_cnt=0; replay_trades=0; hist_trades=0; entry_mins=0; last_exit_idx=-100; last_exit_reason=""
     _cfg=_simple_cfg()
     entry_px=peak_px=sl_px=init_sl_px=target_px=0.0; target_pct=_cfg["target_pct"]
     entry_idx=-1; entry_t="--:--"; side=""; sl_source=""
@@ -1840,8 +1850,8 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
                 else:
                     ex_px=held_px; reason="eod_1515"; tag="⏰ 3:15 EXIT"
                 last_exit_reason=reason; pts=round(ex_px-entry_px,2)
-                if mins>=st_mins:
-                    closed.append({"in_t":entry_t,"out_t":ts,"side":side,"sl_px":init_sl_px,
+                if True:  # full-day history: replay trades shown too
+                    closed.append({"in_t":entry_t,"out_t":ts,"side":side,"replay":bool(entry_mins<st_mins),"sl_px":init_sl_px,
                         "sl_p":round(init_sl_px-entry_px,1),"in_px":entry_px,"out_px":round(ex_px,2),
                         "pts":pts,"rs":round(pts*lot_qty,0),"tag":tag,"peak":round(peak_px,2),
                         "trail_sl":round(sl_px,2),"locked_pts":round(sl_px-entry_px,2),
@@ -1858,33 +1868,38 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         if episode_lock_dir==1 and pt.get("ce_ts",0)<=0: episode_lock_dir=0
         if episode_lock_dir==-1 and pt.get("pe_ts",0)<=0: episode_lock_dir=0
         # --- entry: transition into strong, or strong at session start ---
-        # Bars before start_hm are replay only: they must NOT consume the
-        # 3-trade / 2-loss budget (31 Dec strike switch at 10:56 replayed
-        # 3 hypothetical morning Sensex trades and blocked live signal).
-        if active_dir==0 and confirmed and sess_ok and mins>=st_mins and i-last_exit_idx>=5:
+        # Full-day simulation for history. Phase = replay (before
+        # start_hm) or live (from start_hm); each phase has its own
+        # budget, so replay history never eats the live budget.
+        if active_dir==0 and confirmed and sess_ok and i-last_exit_idx>=5:
+            _replay_phase = mins<st_mins
+            _phase_closed=[t for t in closed if bool(t.get("replay"))==_replay_phase]
+            _phase_trades=replay_trades if _replay_phase else trades_cnt
             consec=0
-            for t in reversed(closed):
+            for t in reversed(_phase_closed):
                 if t["pts"]<=0: consec+=1
                 else: break
-            risk_ok=(trades_cnt<min(int(state.get("max_trades",3) or 3),3) and consec<2
-                     and sum(t["rs"] for t in closed)>-2500)
+            risk_ok=(_phase_trades<min(int(state.get("max_trades",3) or 3),3) and consec<2
+                     and sum(t["rs"] for t in _phase_closed)>-2500)
             prev_dir=series[i-1]["strong_dir"] if i else 0
             _at_start = (i==0 or (int(str(bars[i-1]["t"])[:2])*60+int(str(bars[i-1]["t"])[3:5]))<st_mins)
             want=pt["strong_dir"] if (pt["strong_dir"]!=prev_dir or _at_start) else 0
             if want!=0 and want==episode_lock_dir: want=0
             if risk_ok and want!=0:
-                target_pct=_cfg["target_pct_small"] if (pt["range_bound"] or trades_cnt>=1) else _cfg["target_pct"]
+                target_pct=_cfg["target_pct_small"] if (pt["range_bound"] or _phase_trades>=1) else _cfg["target_pct"]
                 if want==1:
                     entry_px=cc; sl_px,sl_source=_simple_sl(cc,ce_l_h,_cfg["sl_pct"]); side="CALL"
                 else:
                     entry_px=pc; sl_px,sl_source=_simple_sl(pc,pe_l_h,_cfg["sl_pct"]); side="PUT"
                 if 0<sl_px<entry_px:
                     init_sl_px=sl_px; target_px=round(entry_px*(1+target_pct/100.0),2)
-                    active_dir=want; trades_cnt+=1; peak_px=entry_px; entry_t=ts; entry_idx=i
+                    active_dir=want; hist_trades+=1
+                    if _replay_phase: replay_trades+=1
+                    else: trades_cnt+=1
+                    peak_px=entry_px; entry_t=ts; entry_idx=i; entry_mins=mins
                     swing_low_px=swing_sl_px=0.0; gamma_against=0
                     lbl="STRONG CE BUY" if want==1 else "STRONG PE BUY"
-                    if mins>=st_mins:
-                        pills.append({"t":ts,"txt":f"▲ {lbl} ₹{entry_px:.2f} | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source})","clr":"#059669" if want==1 else "#dc2626"})
+                    pills.append({"t":ts,"txt":f"▲ {lbl} ₹{entry_px:.2f} | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source})","clr":"#059669" if want==1 else "#dc2626"})
                     markers.append({"idx":i,"px":entry_px,"lbl":f"▲ {'CE' if want==1 else 'PE'} STRONG","clr":"#059669" if want==1 else "#dc2626","above":False,"entry":entry_px,"sl":sl_px,"t":ts})
     last_b=bars[-1]; last_pt=series[-1] if series else {}
     open_pts=round((float(last_b["cc"]) if active_dir==1 else float(last_b["pc"]))-entry_px,2) if active_dir else 0.0
@@ -1899,12 +1914,12 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         st_bg="#dc2626"
     else:
         nxt=_cfg["target_pct_small"] if (last_pt.get("range_bound") or trades_cnt>=1) else _cfg["target_pct"]
-        st_txt=f"⏸ WAIT [SIMPLE: TS>0 priority (dot optional) + STR>0 + Price cross + >VWAP/POC not extended + Gamma>0 · Target {nxt:g}% · SL {_cfg['sl_pct']:g}%] · ({trades_cnt}/{state['max_trades']})"
+        st_txt=f"⏸ WAIT [SIMPLE: TS>0 priority (dot optional) + STR>0 + Price cross + >VWAP/POC not extended + Gamma>0 · Target {nxt:g}% · SL {_cfg['sl_pct']:g}%] · Live ({trades_cnt}/{state['max_trades']}) · History {hist_trades} trades"
         st_bg="#334155"
     realized=round(sum(t["pts"] for t in closed),2); net_pts=round(realized+open_pts,2)
     hist=list(reversed(closed))
     if active_dir:
-        hist.insert(0,{"in_t":entry_t,"out_t":"OPEN","side":side,"sl_px":round(sl_px,2),
+        hist.insert(0,{"in_t":entry_t,"out_t":"OPEN","side":side,"replay":bool(entry_mins<st_mins),"sl_px":round(sl_px,2),
             "sl_p":round(sl_px-entry_px,1),"in_px":entry_px,
             "out_px":round(float(last_b["cc"] if active_dir==1 else last_b["pc"]),2),
             "pts":open_pts,"rs":round(open_pts*lot_qty,0),"tag":"🟢 RUNNING",
@@ -1912,10 +1927,20 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
             "locked_rs":round(locked_pts*lot_qty,0),"swing_low":swing_low_px,"swing_sl":swing_sl_px,
             "step_trail_sl":0.0,"sl_source":sl_source,"exit_reason":"",
             "target_px":round(target_px,2),"target_pct":target_pct})
+    _live_closed=[t for t in closed if not t.get("replay")]
+    _live_realized=round(sum(t["pts"] for t in _live_closed),2)
+    _open_live_pts=open_pts if (active_dir and entry_mins>=st_mins) else 0.0
     pnl_obj={"net_pts":net_pts,"net_rs":round(net_pts*lot_qty,0),
         "wins":sum(1 for t in closed if t["pts"]>0),"losses":sum(1 for t in closed if t["pts"]<=0),
-        "open_pts":open_pts,"open_rs":round(open_pts*lot_qty,0),"history":hist}
-    sig_obj={"status":st_txt,"bg":st_bg,"dir":active_dir,"trades":trades_cnt,
+        "open_pts":open_pts,"open_rs":round(open_pts*lot_qty,0),"history":hist,
+        "realized_pts":realized,"live_realized_pts":_live_realized,
+        "live_history":[t for t in hist if not t.get("replay")],
+        "live_net_pts":round(_live_realized+_open_live_pts,2),
+        "live_net_rs":round((_live_realized+_open_live_pts)*lot_qty,0),
+        "live_trades":trades_cnt,"replay_trades":replay_trades,
+        "history_trades":hist_trades,"history_from":"09:15","live_from":st_hm,
+        "open_replay":bool(active_dir and entry_mins<st_mins)}
+    sig_obj={"status":st_txt,"bg":st_bg,"dir":active_dir,"trades":trades_cnt,"history_trades":hist_trades,"replay_trades":replay_trades,"entry_replay":bool(active_dir and entry_mins<st_mins),
         "entry":round(entry_px,2),"sl":round(sl_px,2),"sl_pts":round(sl_px-entry_px,1) if active_dir else 0.0,
         "peak":round(peak_px,2),"side":side,"time":entry_t,
         "target_px":round(target_px,2) if active_dir else 0.0,"target_pct":target_pct if active_dir else 0.0,
@@ -2020,6 +2045,9 @@ def apply_live_pnl(sig, pnl, ce_live, pe_live, lot_qty):
         net_pts = round(realized + open_pts, 2)
         pnl["open_pts"] = open_pts; pnl["open_rs"] = round(open_pts*lot_qty,0)
         pnl["net_pts"] = net_pts; pnl["net_rs"] = round(net_pts*lot_qty,0)
+        _lr = float(pnl.get("live_realized_pts", realized if not pnl.get("open_replay") else 0.0) or 0.0)
+        _lo = 0.0 if pnl.get("open_replay") else open_pts
+        pnl["live_net_pts"] = round(_lr+_lo,2); pnl["live_net_rs"] = round((_lr+_lo)*lot_qty,0)
         pnl["realized_pts"] = realized; pnl["live_ltp"] = round(ltp,2)
         sig["open_pts"] = open_pts; sig["open_rs"] = pnl["open_rs"]
         sig["live_ltp"] = round(ltp,2)
@@ -2063,7 +2091,7 @@ def fast_quote_worker():
                             state["pe_ltp_colour"]="green" if state.get("pe_open",0)>state["pe_ltp"] else "red"
                             if not stopped:
                                 apply_live_pnl(state["sig"], state["pnl"], state["ce_ltp"], state["pe_ltp"], lots*cfg["lot"])
-                                state["risk"]["net_rs"]=state["pnl"].get("net_rs",0.0)
+                                state["risk"]["net_rs"]=state["pnl"].get("live_net_rs",0.0)
                             state["last_update"]=datetime.now(IST).strftime("%H:%M:%S IST (STOPPED)" if stopped else "%H:%M:%S IST (RUNNING)")
         except Exception:
             pass
@@ -2182,12 +2210,11 @@ def refresh_bars_and_signals():
 
     apply_live_pnl(sig, pnl, ce_live, pe_live, lot_qty)
     if state["stopped"]:
-        sig["status"] = f"🛑 STOPPED [{idx} {sel}] · CLICK ▶️ START TO BEGIN"
+        # STOP locks live trading only; full-day history/P&L stays
+        # visible for testing (31 Dec: previous trades disappeared).
+        sig["status"] = f"🛑 STOPPED [{idx} {sel}] · CLICK ▶️ START TO BEGIN · History {pnl.get('history_trades',0)} trades"
         sig["bg"] = "#991b1b"
         sig["dir"] = 0
-        sig["markers"] = list()
-        sig["pills"] = list()
-        pnl = {"net_pts": 0.0, "net_rs": 0.0, "wins": 0, "losses": 0, "open_pts": 0.0, "open_rs": 0.0, "history": list()}
     else:
         _pfx = f"[{idx} {sel}] "
         _st = str(sig.get("status", ""))
@@ -2225,7 +2252,7 @@ def refresh_bars_and_signals():
             state["data_warning"]=" | ".join([x for x in (str(state.get("data_warning","")),_dq) if x])
         state["zone_alert"] = z_msg
         state["trades_today"] = sig["trades"]
-        _hist=[t for t in pnl.get("history",[]) if t.get("out_t")!="OPEN"]
+        _hist=[t for t in pnl.get("live_history",[]) if t.get("out_t")!="OPEN"]
         _cl=0
         for _t in _hist:
             if _t.get("pts",0)<=0: _cl+=1
@@ -2233,9 +2260,9 @@ def refresh_bars_and_signals():
         _reason=""
         if sig["trades"]>=3: _reason="max 3 trades/day reached"
         elif _cl>=2: _reason="2 consecutive losses - stop"
-        elif pnl.get("net_rs",0)<=-2500: _reason="daily loss -2500 kill switch"
+        elif pnl.get("live_net_rs",0)<=-2500: _reason="daily loss -2500 kill switch"
         state["risk"].update({"blocked":bool(_reason),"reason":_reason,
-            "consecutive_losses":_cl,"net_rs":pnl.get("net_rs",0.0),
+            "consecutive_losses":_cl,"net_rs":pnl.get("live_net_rs",0.0),
             "trades_today":sig["trades"]})
         state["last_update"] = now_ist.strftime("%H:%M:%S IST (STOPPED)" if state["stopped"] else "%H:%M:%S IST (RUNNING)")
         auto_on = state["auto_trade"]
@@ -2249,6 +2276,7 @@ def refresh_bars_and_signals():
     if auto_st_on and not is_stopped and not pos and str(live_atm) in s_map and abs(sp_live - _base) >= _shift_thresh and live_atm != int(sel):
         with lock:
             state["selected_strike"] = live_atm
+            state["start_hm"] = datetime.now(IST).strftime("%H:%M")  # live budget fresh; history = full-day replay of new strike
             state["manual_poc"] = {"ce": 0.0, "pe": 0.0}  # old-strike POC invalid
             state["base_strike"] = live_atm; state["base_spot"] = sp_live
             state["strike_trade_count"] = 0
@@ -2272,6 +2300,7 @@ def refresh_bars_and_signals():
                         itm_st = (live_atm - cfg["step"]) if closed_side == "CALL" else (live_atm + cfg["step"])
                         if abs(sp_live - int(state.get("base_strike") or int(sel))) >= (500 if idx=="SENSEX" else 150) and str(itm_st) in s_map and itm_st != int(sel):
                             state["selected_strike"] = itm_st
+                            state["start_hm"] = datetime.now(IST).strftime("%H:%M")
                             state["manual_poc"] = {"ce": 0.0, "pe": 0.0}
                             state["strike_trade_count"] = 0
                             state["next_prod"] = "INTRA"
@@ -2426,8 +2455,9 @@ def api_reset():
         state["trades_today"] = 0
         state["strike_trade_count"] = 0
         state["next_prod"] = "INTRA"
-        state["pnl"] = {"net_pts": 0.0, "net_rs": 0.0, "wins": 0, "losses": 0, "open_pts": 0.0, "open_rs": 0.0, "history": list()}
-        log_order("🔄 OVERALL P&L & ROTATION RESET (STOP STATE PRESERVED)")
+        # History preserved: refresh recomputes full-day replay ledger;
+        # Reset only restarts live budget/session (paper: from 09:15).
+        log_order("🔄 LIVE BUDGET & ROTATION RESET · FULL-DAY HISTORY PRESERVED (STOP STATE PRESERVED)")
     if dhan_client["api"]:
         threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
     return jsonify({"ok": True})
@@ -2633,7 +2663,7 @@ HTML += '<div class="kpi profile-card" id="domCard"><span id="domLbl" style="tex
 HTML += '<div id="pocHist" style="font-size:10px;color:var(--sub);margin-top:4px"></div>'
 HTML += '<div id="mktVotes" style="font-size:10px;color:var(--sub);margin-top:4px"></div></div>'
 HTML += '<div class="box"><b style="font-size:11px;color:var(--sub)" id="ledgerTitle">PAPER TRADES & P&L LEDGER:</b>'
-HTML += '<table><thead><tr><th>Time</th><th>Side</th><th>Swing SL (Rs / Pts)</th><th>In to Out</th><th>Pts</th><th>P&L (Rs)</th><th>Exit Reason</th></tr></thead><tbody id="pnlBody"></tbody></table></div>'
+HTML += '<table><thead><tr><th>Entry</th><th>Exit</th><th>Side</th><th>Entry Rs</th><th>Exit Rs</th><th>Target Rs</th><th>SL Rs</th><th>Pts</th><th>P&L (Rs)</th><th>Exit Reason</th></tr></thead><tbody id="pnlBody"></tbody></table></div>'
 HTML += '<div class="box"><div id="pills"></div><div id="logs" style="font-size:11px;color:var(--sub);margin-top:6px;max-height:85px;overflow-y:auto"></div></div>'
 HTML += """<script>
 let lastStatus = "", autoOn = false, scalpOn = false, isStopped = true, latestData = null, hoverIdx = -1;
@@ -3318,7 +3348,18 @@ HTML += """
     }
     if(d.selected_strike && document.activeElement !== ss) ss.value = String(d.selected_strike);
 
-    document.getElementById('pnlBody').innerHTML = (p.history||new Array()).map(t=>'<tr><td>'+t.in_t+'->'+t.out_t+'</td><td><b>'+t.side+'</b></td><td style="color:#f59e0b">Rs '+t.sl_px+' ('+t.sl_p+'p)</td><td>Rs '+t.in_px+'->Rs '+t.out_px+'</td><td style="color:'+(t.pts>=0?'#10b981':'#ef4444')+'"><b>'+(t.pts>=0?'+':'')+t.pts+'</b></td><td style="color:'+(t.rs>=0?'#10b981':'#ef4444')+'"><b>Rs '+t.rs+'</b></td><td>'+t.tag+(t.peak?('<br>Peak Rs '+t.peak+' | Trail Rs '+t.trail_sl+' | Locked '+(t.locked_pts>=0?'+':'')+t.locked_pts+'p (Rs '+t.locked_rs+')'+(t.swing_sl?('<br>Swing SL Rs '+t.swing_sl+' (low Rs '+t.swing_low+') | Source: '+(t.sl_source||'-')):'')+(t.trail_next_step_sl?('<br>Next step SL Rs '+t.trail_next_step_sl+' at Peak Rs '+t.trail_next_peak):'')):'')+'</td></tr>').join('');
+    // Full-day history ledger; save snapshot so restart/redeploy still
+    // shows previous trades before reconnect (same date/index/strike/exp).
+    let _hist=p.history||new Array(), _histSaved=false;
+    const _istDate=new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Kolkata'});
+    const _histKey=_istDate+'|'+d.index+'|'+d.selected_strike+'|'+d.selected_exp;
+    try{
+      if(_hist.length){ localStorage.setItem('ot_trade_history',JSON.stringify({key:_histKey,history:_hist})); }
+      else{ const _sv=JSON.parse(localStorage.getItem('ot_trade_history')||'null');
+        if(_sv && _sv.key===_histKey && (_sv.history||[]).length){ _hist=_sv.history; _histSaved=true; } }
+    }catch(e){}
+    document.getElementById('ledgerTitle').innerText='FULL-DAY TRADE HISTORY (09:15 replay'+(_histSaved?', saved snapshot':'')+') · '+_hist.length+' trades · Live budget '+(p.live_trades||0)+'/3 from '+(p.live_from||'09:15')+' · REPLAY = before live start, not counted in budget:';
+    document.getElementById('pnlBody').innerHTML = _hist.map(t=>'<tr><td>'+t.in_t+(t.replay?' <span style="color:#f59e0b;font-weight:800">REPLAY</span>':'')+'</td><td>'+t.out_t+'</td><td><b>'+t.side+'</b></td><td>Rs '+t.in_px+'</td><td>Rs '+t.out_px+'</td><td style="color:#10b981">Rs '+(t.target_px||'-')+(t.target_pct?' ('+t.target_pct+'%)':'')+'</td><td style="color:#f59e0b">Rs '+t.sl_px+' ('+t.sl_p+'p)</td><td style="color:'+(t.pts>=0?'#10b981':'#ef4444')+'"><b>'+(t.pts>=0?'+':'')+t.pts+'</b></td><td style="color:'+(t.rs>=0?'#10b981':'#ef4444')+'"><b>Rs '+t.rs+'</b></td><td>'+t.tag+(t.peak?('<br>Peak Rs '+t.peak+' | Trail Rs '+t.trail_sl+' | Locked '+(t.locked_pts>=0?'+':'')+t.locked_pts+'p (Rs '+t.locked_rs+')'):'')+'</td></tr>').join('') || '<tr><td colspan="10" style="color:var(--sub)">No trades yet today</td></tr>';
     document.getElementById('pills').innerHTML = (d.sig.pills||new Array()).map(x=>'<span class="pill" style="background:'+x.clr+'">'+x.t+' - '+x.txt+'</span>').join('');
     document.getElementById('logs').innerHTML = (d.order_logs||new Array()).join('<br>');
     const ph = d.phase1 || {};
