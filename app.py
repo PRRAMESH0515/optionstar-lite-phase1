@@ -185,18 +185,39 @@ def place_dhan_mkt(txn, sec_id, qty, exch_str, prod_mode, label):
 # be unit-tested with synthetic bars.
 # ============================================================================
 
-def _bar_profile_bins(bar, leg):
-    """Hybrid volume-by-price contribution of ONE candle (0.5-pt bins).
+def _poc_bin_width(px):
+    """Adaptive POC bin width: 0.5pt deep-OTM, 1pt normal/Sensex.
+    31 Dec Sensex 81800: 0.5pt bins fragmented expiry volume (top bin
+    only ~2% of session) and POC sat 180/225 vs OptionStar 220.75/262;
+    1pt bins + kernel smoothing (below) group the value cluster."""
+    return 0.5 if float(px or 0) < 80 else 1.0
 
-    70% of volume at the close bin + 30% distributed triangularly across
-    the low-high range toward anchor 0.5*close + 0.5*typical price.
-    Why hybrid (30 Dec live): close-only gave CALL POC 209 (OptionStar
-    208.80) but PUT 108 (OptionStar 123, footprint heaviest level
-    ~123-124); full range distribution fixed PUT in synthetic but broke
-    CALL live (111.5 - later decline candles smeared volume into the
-    ~111 bin). Strong close weight restores CALL, range share still
-    lifts footprint levels like PUT 123. Approx of tick footprint.
-    Returns (bins dict, volume).
+def _poc_challenger(bins):
+    """Kernel-smoothed POC challenger: score = bin + 0.5x neighbours
+    (+/-1 bin) + 0.25x (+/-2 bins). Footprint value clusters span
+    several rupees on expiry; single-bin max is noise. Returns
+    (poc_price, smoothed_score_of_poc, scores dict)."""
+    if not bins: return 0.0, 0.0, {}
+    width = 0.5 if any(abs(px*2-round(px*2))>1e-9 or (round(px*2)%2==1) for px in bins) else 1.0
+    scores = {}
+    for px, v in bins.items():
+        scores[px] = (v + 0.5*(bins.get(round(px-width,2),0.0)+bins.get(round(px+width,2),0.0))
+                      + 0.25*(bins.get(round(px-2*width,2),0.0)+bins.get(round(px+2*width,2),0.0)))
+    poc = max(scores, key=scores.get)
+    return poc, scores[poc], scores
+
+def _bar_profile_bins(bar, leg):
+    """Hybrid volume-by-price contribution of ONE candle.
+
+    65% of volume at the close bin + 35% distributed triangularly across
+    the low-high range toward anchor 0.5*close + 0.5*typical price,
+    in adaptive bins (_poc_bin_width). Early-session anchor weight:
+    bars <=09:30 x1.15, <=10:00 x1.05 (OptionStar POC anchors early:
+    Sensex PE POC 262 held while later expiry volume piled at 218-225;
+    Nifty PUT POC 123 anchored 09:17). Why hybrid (30 Dec live):
+    close-only CALL 209 (OptionStar 208.80) but PUT 108 (123); full
+    range distribution broke CALL live (111.5). Approx of footprint.
+    Returns (bins dict, weighted volume).
     """
     if leg == "ce":
         hk, lk, ck, vk = "ch", "cl", "cc", "cv"
@@ -210,27 +231,29 @@ def _bar_profile_bins(bar, leg):
     if high < low:
         high, low = low, high
     vol = max(float(bar.get(vk, 0) or 0), 0.0) or 1.0
+    _t = str(bar.get("t", ""))
+    if _t and _t <= "09:30": vol *= 1.15
+    elif _t and _t <= "10:00": vol *= 1.05
+    width = _poc_bin_width(close)
+    def _bin(x): return round(round(x / width) * width, 2)
     bins = {}
-    close_bin = round(close * 2.0) / 2.0
-    bins[close_bin] = bins.get(close_bin, 0.0) + 0.70 * vol
+    bins[_bin(close)] = bins.get(_bin(close), 0.0) + 0.65 * vol
     typical = (high + low + close) / 3.0
     anchor = 0.5 * close + 0.5 * typical
     rng = max(high - low, 0.0)
-    lo_bin = round(low * 2.0) / 2.0
-    hi_bin = round(high * 2.0) / 2.0
-    if hi_bin <= lo_bin or rng < 0.5:
-        bin_px = round(anchor * 2.0) / 2.0
-        bins[bin_px] = bins.get(bin_px, 0.0) + 0.30 * vol
+    lo_bin, hi_bin = _bin(low), _bin(high)
+    if hi_bin <= lo_bin or rng < width:
+        bins[_bin(anchor)] = bins.get(_bin(anchor), 0.0) + 0.35 * vol
     else:
         weights = []
         px = lo_bin
         while px <= hi_bin + 1e-9:
             w = max(0.05, 1.0 - abs(px - anchor) / max(rng, 1.0))
             weights.append((round(px, 2), w))
-            px += 0.5
+            px += width
         wsum = sum(w for _, w in weights) or 1.0
         for px, w in weights:
-            bins[px] = bins.get(px, 0.0) + 0.30 * vol * w / wsum
+            bins[px] = bins.get(px, 0.0) + 0.35 * vol * w / wsum
     return bins, vol
 
 
@@ -246,7 +269,7 @@ def _volume_profile_bins(bars, leg):
     return bins, total
 
 
-def _developing_poc(bars, leg, margin=1.15):
+def _developing_poc(bars, leg, margin=1.25):
     """Developing POC with hysteresis, replayed over session bars.
 
     POC anchors early and only shifts when a challenger bin's cumulative
@@ -266,10 +289,10 @@ def _developing_poc(bars, leg, margin=1.15):
         for px, v in contrib.items():
             bins[px] = bins.get(px, 0.0) + v
         total += vol
-        challenger = max(bins, key=bins.get)
+        challenger, ch_score, scores = _poc_challenger(bins)
         if poc == 0.0 or challenger == poc:
             poc = challenger
-        elif bins[challenger] > bins.get(poc, 0.0) * margin:
+        elif ch_score > scores.get(poc, 0.0) * margin:
             poc = challenger
     return poc, bins, total
 
@@ -1439,7 +1462,7 @@ def _simple_series(bars):
     # compute_str_zero series may be shorter if bars filtered differently; align tail
     str_vals=[x["value"] for x in str_series]
     if len(str_vals)<len(bars): str_vals=[0.0]*(len(bars)-len(str_vals))+str_vals
-    out=[]; sum_ce_pv=sum_ce_v=sum_pe_pv=sum_pe_v=0.0; ce_sm=pe_sm=0.0; alpha=2.0/5.0
+    out=[]; sum_ce_pv=sum_ce_v=sum_pe_pv=sum_pe_v=0.0; ce_sm=pe_sm=0.0; alpha=0.30
     ce_bins={}; pe_bins={}; ce_poc=pe_poc=0.0; gamma_ema=None
     ce_streak=pe_streak=0; ce_cross_age=999; pe_cross_age=999; crosses=[]; str_ema=None
     for i,b in enumerate(bars):
@@ -1449,27 +1472,35 @@ def _simple_series(bars):
         cv=max(float(b.get("cv",1) or 1),1.0); pv=max(float(b.get("pv",1) or 1),1.0)
         sum_ce_pv+=((ch+cl+cc)/3.0)*cv; sum_ce_v+=cv; ce_vw=sum_ce_pv/sum_ce_v
         sum_pe_pv+=((ph+pl+pc)/3.0)*pv; sum_pe_v+=pv; pe_vw=sum_pe_pv/sum_pe_v
-        # TS = recent momentum (5-bar %) + 0.3 x VWAP distance.
-        # Session-VWAP-only TS entered Sensex PE at 294 (31 Dec test);
-        # OptionStar TS dots turn >0 on the rise from ~248.
+        # TS = VWAP-distance dominant + small momentum (31 Dec fix).
+        # Old momentum-dominant TS saturated +-100 and flipped in 1 bar
+        # on expiry (PE TS +88 at 10:12 while PE 258 < VWAP 271, -66 at
+        # 10:17, +77 at 10:19); OptionStar TS is smooth: PE TS stays
+        # negative below VWAP, turns >0 on reclaim (10:26-27 PE 270-284
+        # > VWAP 267/POC 262 = Aggressive Buy). Raw = 1.2xVWAP-dist%
+        # + 0.35x5-bar momentum% (capped) + 0.5xbody%; EMA alpha 0.30, seeded 0.
         _ref=bars[max(0,i-5)]
-        ce_mom=(cc/float(_ref["cc"])-1)*100.0 if float(_ref["cc"]) else 0.0
-        pe_mom=(pc/float(_ref["pc"])-1)*100.0 if float(_ref["pc"]) else 0.0
-        ce_pct=ce_mom+0.3*(((cc-ce_vw)/ce_vw*100.0) if ce_vw else 0.0)
-        pe_pct=pe_mom+0.3*(((pc-pe_vw)/pe_vw*100.0) if pe_vw else 0.0)
-        ce_sm=ce_pct if i==0 else alpha*ce_pct+(1-alpha)*ce_sm
-        pe_sm=pe_pct if i==0 else alpha*pe_pct+(1-alpha)*pe_sm
-        ce_ts=100.0*math.tanh(ce_sm*0.25); pe_ts=100.0*math.tanh(pe_sm*0.25)
+        ce_mom=max(-15.0,min(15.0,(cc/float(_ref["cc"])-1)*100.0)) if float(_ref["cc"]) else 0.0
+        pe_mom=max(-15.0,min(15.0,(pc/float(_ref["pc"])-1)*100.0)) if float(_ref["pc"]) else 0.0
+        ce_dist=((cc-ce_vw)/ce_vw*100.0) if ce_vw else 0.0
+        pe_dist=((pc-pe_vw)/pe_vw*100.0) if pe_vw else 0.0
+        ce_body=((cc-co)/co*100.0) if co else 0.0
+        pe_body=((pc-po)/po*100.0) if po else 0.0
+        ce_pct=1.2*ce_dist+0.35*ce_mom+0.5*ce_body
+        pe_pct=1.2*pe_dist+0.35*pe_mom+0.5*pe_body
+        ce_sm=alpha*ce_pct+(1-alpha)*ce_sm  # seed 0: first expiry bar must not poison EMA
+        pe_sm=alpha*pe_pct+(1-alpha)*pe_sm
+        ce_ts=100.0*math.tanh(ce_sm*0.18); pe_ts=100.0*math.tanh(pe_sm*0.18)
         # developing POC (hybrid bins + hysteresis), incremental
         for leg,bins in (("ce",ce_bins),("pe",pe_bins)):
             contrib,_v=_bar_profile_bins(b,leg)
             for px,v in contrib.items(): bins[px]=bins.get(px,0.0)+v
         if ce_bins:
-            ch_bin=max(ce_bins,key=ce_bins.get)
-            if ce_poc==0 or ch_bin==ce_poc or ce_bins[ch_bin]>ce_bins.get(ce_poc,0)*1.15: ce_poc=ch_bin
+            ch_bin,ch_sc,ce_sc=_poc_challenger(ce_bins)
+            if ce_poc==0 or ch_bin==ce_poc or ch_sc>ce_sc.get(ce_poc,0)*1.25: ce_poc=ch_bin
         if pe_bins:
-            ch_bin=max(pe_bins,key=pe_bins.get)
-            if pe_poc==0 or ch_bin==pe_poc or pe_bins[ch_bin]>pe_bins.get(pe_poc,0)*1.15: pe_poc=ch_bin
+            ch_bin,ch_sc,pe_sc=_poc_challenger(pe_bins)
+            if pe_poc==0 or ch_bin==pe_poc or ch_sc>pe_sc.get(pe_poc,0)*1.25: pe_poc=ch_bin
         ce_streak=ce_streak+1 if ce_ts>0 else 0
         pe_streak=pe_streak+1 if pe_ts>0 else 0
         prev=bars[i-1] if i else b
@@ -1477,16 +1508,23 @@ def _simple_series(bars):
         else: ce_cross_age+=1
         if i and float(prev["pc"])<=float(prev["cc"]) and pc>cc: pe_cross_age=0; crosses.append(i)
         else: pe_cross_age+=1
-        gamma_raw=max(-15.0,min(15.0,(ce_ts-pe_ts)/5.0))
-        gamma_ema=gamma_raw if gamma_ema is None else 0.5*gamma_raw+0.5*gamma_ema
-        _str_raw=(ce_mom-pe_mom)+0.3*((((cc-ce_vw)/ce_vw*100.0) if ce_vw else 0.0)-(((pc-pe_vw)/pe_vw*100.0) if pe_vw else 0.0))
-        str_ema=_str_raw if str_ema is None else 0.35*_str_raw+0.65*str_ema
+        gamma_raw=max(-15.0,min(15.0,(ce_ts-pe_ts)/7.0))
+        gamma_ema=0.35*gamma_raw+0.65*(gamma_ema or 0.0)
+        _str_raw=1.2*(ce_dist-pe_dist)+0.35*(ce_mom-pe_mom)
+        str_ema=0.30*_str_raw+0.70*(str_ema or 0.0)
         str_v=str_ema
         recent_crosses=sum(1 for x in crosses if i-x<30)
         range_bound=bool(abs(str_v)<2.0 or recent_crosses>=3)
         # TS>0 priority gate; streak>=3 (continue dot) optional, shown only.
-        ce_strong=bool(str_v>0 and ce_ts>0 and ce_ts>pe_ts and cc>pc and gamma_ema>0 and cc>=co)
-        pe_strong=bool(str_v<0 and pe_ts>0 and pe_ts>ce_ts and pc>cc and gamma_ema<0 and pc>=po)
+        # Aggressive acceptance (31 Dec 10:27): price > VWAP and > POC,
+        # not extended >12% above VWAP (chasing expiry spikes at +14-29%
+        # above VWAP wasted all 3 trades before 10:27). Candle: green OR
+        # close above prev close (red-candle flicker broke strong state).
+        _prev_cc=float(prev["cc"]); _prev_pc=float(prev["pc"])
+        ce_strong=bool(str_v>0 and ce_ts>0 and ce_ts>pe_ts and cc>pc and gamma_ema>0
+                       and cc>ce_vw and cc>ce_poc and cc<=ce_vw*1.12 and (cc>=co or cc>_prev_cc))
+        pe_strong=bool(str_v<0 and pe_ts>0 and pe_ts>ce_ts and pc>cc and gamma_ema<0
+                       and pc>pe_vw and pc>pe_poc and pc<=pe_vw*1.12 and (pc>=po or pc>_prev_pc))
         # both cannot be strong (price/gamma opposite); keep stronger TS if data glitch
         if ce_strong and pe_strong:
             if ce_ts>=pe_ts: pe_strong=False
@@ -1497,6 +1535,8 @@ def _simple_series(bars):
             "ce_ts_streak":ce_streak,"pe_ts_streak":pe_streak,
             "ce_cross_age":ce_cross_age,"pe_cross_age":pe_cross_age,
             "ce_poc":round(ce_poc,2),"pe_poc":round(pe_poc,2),
+            "ce_above_vwap_poc":bool(cc>ce_vw and cc>ce_poc),"pe_above_vwap_poc":bool(pc>pe_vw and pc>pe_poc),
+            "ce_extended":bool(ce_vw and cc>ce_vw*1.12),"pe_extended":bool(pe_vw and pc>pe_vw*1.12),
             "ce_vwap":round(ce_vw,2),"pe_vwap":round(pe_vw,2),
             "range_bound":range_bound,"recent_crosses":recent_crosses,
             "ce_strong":ce_strong,"pe_strong":pe_strong,
@@ -1514,10 +1554,10 @@ def compute_simple_rule(bars, trades_today=0, cfg=None):
     return {"label":label,"strong_dir":last["strong_dir"],"range_bound":last["range_bound"],
         "target_pct_next":target_pct,"recent_crosses":last["recent_crosses"],"config":cfg,
         "ts_priority":True,"dot_optional":True,
-        "ce":{"price":round(float(b["cc"]),2),"str":last["ce_str"],"ts":last["ce_ts"],"ts_streak":last["ce_ts_streak"],"dot_continue":last["ce_ts_streak"]>=3,"gamma":last["gamma_ce"],"poc":last["ce_poc"],"vwap":last["ce_vwap"],"price_cross":bool(float(b["cc"])>float(b["pc"])),"strong":last["ce_strong"]},
-        "pe":{"price":round(float(b["pc"]),2),"str":last["pe_str"],"ts":last["pe_ts"],"ts_streak":last["pe_ts_streak"],"dot_continue":last["pe_ts_streak"]>=3,"gamma":last["gamma_pe"],"poc":last["pe_poc"],"vwap":last["pe_vwap"],"price_cross":bool(float(b["pc"])>float(b["cc"])),"strong":last["pe_strong"]},
+        "ce":{"price":round(float(b["cc"]),2),"str":last["ce_str"],"ts":last["ce_ts"],"ts_streak":last["ce_ts_streak"],"dot_continue":last["ce_ts_streak"]>=3,"gamma":last["gamma_ce"],"poc":last["ce_poc"],"vwap":last["ce_vwap"],"price_cross":bool(float(b["cc"])>float(b["pc"])),"above_vwap_poc":last.get("ce_above_vwap_poc",False),"extended":last.get("ce_extended",False),"strong":last["ce_strong"]},
+        "pe":{"price":round(float(b["pc"]),2),"str":last["pe_str"],"ts":last["pe_ts"],"ts_streak":last["pe_ts_streak"],"dot_continue":last["pe_ts_streak"]>=3,"gamma":last["gamma_pe"],"poc":last["pe_poc"],"vwap":last["pe_vwap"],"price_cross":bool(float(b["pc"])>float(b["cc"])),"above_vwap_poc":last.get("pe_above_vwap_poc",False),"extended":last.get("pe_extended",False),"strong":last["pe_strong"]},
         "series":series[-60:],
-        "rule":f"TS>0 priority (dot continue optional) + STR>0 + price cross + Gamma>0 = STRONG BUY; Gamma change exit; Target {cfg['target_pct']:g}% (range/2nd {cfg['target_pct_small']:g}%); SL swing/{cfg['sl_pct']:g}%"}
+        "rule":f"TS>0 priority (dot continue optional) + STR>0 + price cross + price>VWAP/POC (not >12% extended) + Gamma>0 = STRONG BUY; Gamma change exit; Target {cfg['target_pct']:g}% (range/2nd {cfg['target_pct_small']:g}%); SL swing/{cfg['sl_pct']:g}%"}
 
 def _simple_sl(entry_px, lows, sl_pct=8.0):
     """Swing-low SL preferred if sensibly below entry, else sl_pct% SL.
@@ -1733,6 +1773,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
     pills=[]; markers=[]; closed=[]
     ce_l_h=[]; pe_l_h=[]
     gamma_against=0
+    episode_lock_dir=0  # after exit, same-dir re-entry only after TS<=0 reset
     last_idx=len(bars)-1
     for i,b in enumerate(bars):
         ts=str(b["t"]); mins=int(ts[:2])*60+int(ts[3:5])
@@ -1761,7 +1802,10 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
             gamma_against=gamma_against+1 if gamma_held<0 else 0
             bars_held=i-entry_idx
             target_hit=held_hi>=target_px>0
-            sl_hit=(held_lo<=sl_px) if sl_source!="swing_trail" else (held_px<=sl_px)
+            # SL on CLOSE/live price, not wick low: expiry 1m ranges are
+            # huge (31 Dec Sensex PE entry 270, 10:28 wick low 248 but
+            # close 258, target hit 10:31). Target keeps high-touch.
+            sl_hit=held_px<=sl_px
             gamma_exit=gamma_against>=2 and bars_held>=2
             if eod or target_hit or sl_hit or gamma_exit:
                 if target_hit and not sl_hit:
@@ -1784,10 +1828,17 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
                         "target_px":round(target_px,2),"target_pct":target_pct})
                     pills.append({"t":ts,"txt":f"{tag} @ ₹{ex_px:.2f} ({pts:+.1f})","clr":"#16a34a" if pts>=0 else "#dc2626"})
                 markers.append({"idx":i,"px":round(ex_px,2),"lbl":f"✖ {pts:+.0f}","clr":"#eab308","above":True,"entry":entry_px,"sl":sl_px,"t":ts})
+                episode_lock_dir=active_dir
                 active_dir=0; last_exit_idx=i; gamma_against=0
                 continue
-        # --- entry: transition into strong only ---
-        if active_dir==0 and confirmed and sess_ok and i-last_exit_idx>=5:
+        # episode reset: TS of locked direction back <=0
+        if episode_lock_dir==1 and pt.get("ce_ts",0)<=0: episode_lock_dir=0
+        if episode_lock_dir==-1 and pt.get("pe_ts",0)<=0: episode_lock_dir=0
+        # --- entry: transition into strong, or strong at session start ---
+        # Bars before start_hm are replay only: they must NOT consume the
+        # 3-trade / 2-loss budget (31 Dec strike switch at 10:56 replayed
+        # 3 hypothetical morning Sensex trades and blocked live signal).
+        if active_dir==0 and confirmed and sess_ok and mins>=st_mins and i-last_exit_idx>=5:
             consec=0
             for t in reversed(closed):
                 if t["pts"]<=0: consec+=1
@@ -1795,7 +1846,9 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
             risk_ok=(trades_cnt<min(int(state.get("max_trades",3) or 3),3) and consec<2
                      and sum(t["rs"] for t in closed)>-2500)
             prev_dir=series[i-1]["strong_dir"] if i else 0
-            want=pt["strong_dir"] if pt["strong_dir"]!=prev_dir else 0
+            _at_start = (i==0 or (int(str(bars[i-1]["t"])[:2])*60+int(str(bars[i-1]["t"])[3:5]))<st_mins)
+            want=pt["strong_dir"] if (pt["strong_dir"]!=prev_dir or _at_start) else 0
+            if want!=0 and want==episode_lock_dir: want=0
             if risk_ok and want!=0:
                 target_pct=_cfg["target_pct_small"] if (pt["range_bound"] or trades_cnt>=1) else _cfg["target_pct"]
                 if want==1:
@@ -1823,7 +1876,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         st_bg="#dc2626"
     else:
         nxt=_cfg["target_pct_small"] if (last_pt.get("range_bound") or trades_cnt>=1) else _cfg["target_pct"]
-        st_txt=f"⏸ WAIT [SIMPLE: TS>0 priority (dot optional) + STR>0 + Price cross + Gamma>0 · Target {nxt:g}% · SL {_cfg['sl_pct']:g}%] · ({trades_cnt}/{state['max_trades']})"
+        st_txt=f"⏸ WAIT [SIMPLE: TS>0 priority (dot optional) + STR>0 + Price cross + >VWAP/POC not extended + Gamma>0 · Target {nxt:g}% · SL {_cfg['sl_pct']:g}%] · ({trades_cnt}/{state['max_trades']})"
         st_bg="#334155"
     realized=round(sum(t["pts"] for t in closed),2); net_pts=round(realized+open_pts,2)
     hist=list(reversed(closed))
@@ -1915,7 +1968,8 @@ def load_chain_and_bars(idx_name, req_exp="", req_strike=0, reset_rotation=True)
             state["data_warning"] = " | ".join([x for x in (_exp_warn,_st_warn) if x])
             state["stopped"] = True
             state["auto_trade"] = False
-            state["start_hm"] = "09:15"
+            # preserve start_hm set by strike/index switch (new session);
+            # default 09:15 only when never set / explicit reset
             if reset_rotation:
                 state["strike_trade_count"] = 0
                 state["next_prod"] = "INTRA"
@@ -2098,7 +2152,8 @@ def refresh_bars_and_signals():
         "po": round(b["po"], 2), "ph": round(b["ph"], 2), "pl": round(b["pl"], 2), "pe": round(b["pc"], 2),
         "ce_ts": b.get("ce_ts", 0.0), "pe_ts": b.get("pe_ts", 0.0),
         "ce_str": b.get("ce_str",0.0), "pe_str": b.get("pe_str",0.0),
-        "gamma_ce": b.get("gamma_ce",0.0), "gamma_pe": b.get("gamma_pe",0.0)
+        "gamma_ce": b.get("gamma_ce",0.0), "gamma_pe": b.get("gamma_pe",0.0),
+        "cv": b.get("cv",0), "pv": b.get("pv",0)
     } for b in bars]
 
     apply_live_pnl(sig, pnl, ce_live, pe_live, lot_qty)
@@ -2315,6 +2370,9 @@ def api_cfg():
             state["auto_strike"] = False
            
     if any(k in d for k in ("index", "exp", "strike")):
+        with lock:
+            _now_hm=datetime.now(IST).strftime("%H:%M")
+            state["start_hm"]=_now_hm if _now_hm>"09:20" else "09:15"
         threading.Thread(target=load_chain_and_bars, args=(d.get("index", state["index"]), d.get("exp", ""), int(d.get("strike", 0)), True), daemon=True).start()
     elif dhan_client["api"]:
         threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
@@ -2354,7 +2412,10 @@ def api_stop():
 def api_start():
     with lock:
         state["stopped"] = False
-        state["start_hm"] = "09:15" if not state["auto_trade"] else datetime.now(IST).strftime("%H:%M")
+        # Preserve session start (strike switch / auto GO LIVE time);
+        # explicit Reset restores full-day paper replay from 09:15.
+        if state["auto_trade"]:
+            state["start_hm"] = datetime.now(IST).strftime("%H:%M")
         log_order(f"▶️ START CLICKED · RUNNING ON {state['index']} {state['selected_strike']}")
     if dhan_client["api"]:
         threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
