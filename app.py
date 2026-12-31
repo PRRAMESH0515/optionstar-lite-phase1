@@ -65,7 +65,7 @@ state = {
     "ui_config": {"show_dex": False, "show_dom": False, "show_smi": False, "show_cpr": False},
     # Simple-rule % config (Ramesh 31 Dec): configurable in UI, defaults
     # target 10%, range-bound/2nd+ trade 5%, percent SL 8% (swing preferred).
-    "simple_config": {"target_pct": 10.0, "target_pct_small": 5.0, "sl_pct": 8.0},
+    "simple_config": {"target_pct": 10.0, "target_pct_small": 5.0, "sl_pct": 8.0, "max_trades_history": 0, "max_trades_live": 3, "entry_until": "15:15"},  # 0 history = unlimited till entry_until
     # Manual POC override (Ramesh 31 Dec): OptionStar POC typed in UI.
     # 0 = auto (candle/tick) for that leg; >0 overrides entry + display.
     "manual_poc": {"ce": 0.0, "pe": 0.0},
@@ -1458,9 +1458,21 @@ def _simple_cfg(cfg=None):
         except Exception: v = default
         if v != v or v in (float("inf"), float("-inf")): v = default
         return round(max(lo, min(hi, v)), 2)
+    def _int(key, default, lo, hi):
+        try: v=int(float(src.get(key, default)))
+        except Exception: v=default
+        return max(lo, min(hi, v))
+    _eu=str(src.get("entry_until","15:15") or "15:15")
+    try:
+        _h,_m=int(_eu[:2]),int(_eu[3:5]); assert 9<=_h<=15 and 0<=_m<=59 and (_h*60+_m)<=15*60+29
+        _eu=f"{_h:02d}:{_m:02d}"
+    except Exception: _eu="15:15"
     return {"target_pct": _pct("target_pct", 10.0, 0.5, 50.0),
             "target_pct_small": _pct("target_pct_small", 5.0, 0.5, 50.0),
-            "sl_pct": _pct("sl_pct", 8.0, 0.5, 30.0)}
+            "sl_pct": _pct("sl_pct", 8.0, 0.5, 30.0),
+            "max_trades_history": _int("max_trades_history",0,0,100),
+            "max_trades_live": _int("max_trades_live",3,0,100),
+            "entry_until": _eu}
 def _manual_poc(src=None):
     """Sanitised manual POC override {ce,pe}; 0/invalid = auto leg."""
     src = src if isinstance(src, dict) else state.get("manual_poc", {})
@@ -1826,7 +1838,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
       + STR leg >0 + price crossed above other leg + Gamma leg >0.
     Exit: target cfg% (default 10%; range/2nd default 5%), swing/SL cfg%,
       Gamma change against held leg 2 confirmed bars, or 15:15 EOD.
-    Risk: max 3, stop 2 consecutive losses, -2500. One position.
+    History/replay: configurable max (default 0=unlimited) entries until entry_until (default 15:15). Live risk separate: configurable max live (default 3, 0=unlimited), stop 2 consecutive losses, -2500.
     Old ORB/SMI/VWAP-break entries/exits removed from trade logic.
 
     HISTORY (31 Dec): simulation ALWAYS runs full day from 09:15 so the
@@ -1866,8 +1878,9 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         b["ce_str"]=pt["ce_str"]; b["pe_str"]=pt["pe_str"]
         b["gamma_ce"]=pt["gamma_ce"]; b["gamma_pe"]=pt["gamma_pe"]
         confirmed=i<last_idx
-        sess_ok=(9*60+15)<=mins<=(15*60+14)  # session start 09:15 (morning entry)
-        eod=mins>=(15*60+15)
+        _eu_m=int(_cfg["entry_until"][:2])*60+int(_cfg["entry_until"][3:5])
+        sess_ok=(9*60+15)<=mins<=_eu_m  # continue entries until 15:15 default
+        eod=mins>_eu_m  # force exit after entry_until (15:15 bar can enter, exits next bar)
         # --- exit first (so re-entry same bar impossible) ---
         if active_dir!=0 and confirmed:
             held_px=cc if active_dir==1 else pc
@@ -1934,8 +1947,10 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
             for t in reversed(_phase_closed):
                 if t["pts"]<=0: consec+=1
                 else: break
-            risk_ok=(_phase_trades<min(int(state.get("max_trades",3) or 3),3) and consec<2
-                     and sum(t["rs"] for t in _phase_closed)>-2500)
+            _max_phase=_cfg["max_trades_history"] if _replay_phase else _cfg["max_trades_live"]
+            # replay/history: only configurable count cap (0=unlimited), continue till entry_until.
+            # live: count cap + 2-loss + -2500 risk separate.
+            risk_ok=(_max_phase==0 or _phase_trades<_max_phase) and (_replay_phase or (consec<2 and sum(t["rs"] for t in _phase_closed)>-2500))
             prev_dir=series[i-1]["strong_dir"] if i else 0
             _at_start = (i==0 or (int(str(bars[i-1]["t"])[:2])*60+int(str(bars[i-1]["t"])[3:5]))<st_mins)
             # Fresh onset only: enter within 3 bars of strong onset, or
@@ -1974,7 +1989,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         st_bg="#dc2626"
     else:
         nxt=_cfg["target_pct_small"] if (last_pt.get("range_bound") or trades_cnt>=1) else _cfg["target_pct"]
-        st_txt=f"⏸ WAIT [SIMPLE: TS>0 priority (dot optional) + STR>0 + Price cross + >VWAP/POC not extended + Gamma>0 · Target {nxt:g}% · SL {_cfg['sl_pct']:g}%] · Live ({trades_cnt}/{state['max_trades']}) · History {hist_trades} trades"
+        st_txt=f"⏸ WAIT [SIMPLE: TS>0 priority (dot optional) + STR>0 + Price cross + >VWAP/POC not extended + Gamma>0 · Target {nxt:g}% · SL {_cfg['sl_pct']:g}% · Entry till {_cfg['entry_until']}] · Live ({trades_cnt}/{'∞' if _cfg['max_trades_live']==0 else _cfg['max_trades_live']}) · History {hist_trades}/{'∞' if _cfg['max_trades_history']==0 else _cfg['max_trades_history']} trades"
         st_bg="#334155"
     realized=round(sum(t["pts"] for t in closed),2); net_pts=round(realized+open_pts,2)
     hist=list(reversed(closed))
@@ -1997,7 +2012,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         "live_history":[t for t in hist if not t.get("replay")],
         "live_net_pts":round(_live_realized+_open_live_pts,2),
         "live_net_rs":round((_live_realized+_open_live_pts)*lot_qty,0),
-        "live_trades":trades_cnt,"replay_trades":replay_trades,
+        "live_trades":trades_cnt,"replay_trades":replay_trades,"max_trades_history":_cfg["max_trades_history"],"max_trades_live":_cfg["max_trades_live"],"entry_until":_cfg["entry_until"],
         "history_trades":hist_trades,"history_from":"09:15","live_from":st_hm,
         "open_replay":bool(active_dir and entry_mins<st_mins)}
     sig_obj={"status":st_txt,"bg":st_bg,"dir":active_dir,"trades":trades_cnt,"history_trades":hist_trades,"replay_trades":replay_trades,"entry_replay":bool(active_dir and entry_mins<st_mins),
@@ -2010,7 +2025,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         "smi_hold":False,"smi_strong_dir":0,"smi_label":"WAIT","profit_trail_active":False,
         "locked_pts":locked_pts,"locked_rs":round(locked_pts*lot_qty,0),
         "trail_next_step_sl":0.0,"trail_next_peak":0.0,
-        "trail_rule":f"Simple rule: TS>0 priority, dot optional; target {_cfg['target_pct']:g}% (range/2nd {_cfg['target_pct_small']:g}%), swing/{_cfg['sl_pct']:g}% SL, Gamma change exit, 15:15 EOD",
+        "trail_rule":f"Simple rule: TS>0 priority, dot optional; target {_cfg['target_pct']:g}% (range/2nd {_cfg['target_pct_small']:g}%), swing/{_cfg['sl_pct']:g}% SL, Gamma change exit, entries till {_cfg['entry_until']}",
         "simple_config":_cfg,"manual_poc":_manual_poc(),
         "peak_profit_pts":round(peak_px-entry_px,2) if active_dir else 0.0,
         "ce_mid":0.0,"pe_mid":0.0,"orb_tgts":[round(target_px,2)] if active_dir else [],
@@ -2424,16 +2439,17 @@ def api_cfg():
                 return jsonify({"ok": False})
             state["auto_trade"] = bool(d["auto_trade"])
             if state["auto_trade"]:
-                state["max_trades"] = 3  # automatic risk cap; lots forced to 1 in refresh
+                state["max_trades"] = _simple_cfg()["max_trades_live"]; state.setdefault("risk",{})["max_trades_day"]=state["max_trades"]
             state["start_hm"] = datetime.now(IST).strftime("%H:%M") if state["auto_trade"] else "09:15"
             log_order(f"MODE -> {'LIVE TRADE (REAL DHAN)' if state['auto_trade'] else 'PAPER TRADE (FULL DAY P&L)'}")
             return jsonify({"ok": True})
-        if any(k in d for k in ("simple_target_pct","simple_target_pct_small","simple_sl_pct")):
-            _sc=state.setdefault("simple_config",{"target_pct":10.0,"target_pct_small":5.0,"sl_pct":8.0})
-            for _dk,_k in (("simple_target_pct","target_pct"),("simple_target_pct_small","target_pct_small"),("simple_sl_pct","sl_pct")):
+        if any(k in d for k in ("simple_target_pct","simple_target_pct_small","simple_sl_pct","simple_max_trades_history","simple_max_trades_live","simple_entry_until")):
+            _sc=state.setdefault("simple_config",{"target_pct":10.0,"target_pct_small":5.0,"sl_pct":8.0,"max_trades_history":0,"max_trades_live":3,"entry_until":"15:15"})
+            for _dk,_k in (("simple_target_pct","target_pct"),("simple_target_pct_small","target_pct_small"),("simple_sl_pct","sl_pct"),("simple_max_trades_history","max_trades_history"),("simple_max_trades_live","max_trades_live"),("simple_entry_until","entry_until")):
                 if _dk in d: _sc[_k]=d[_dk]
             state["simple_config"]=_simple_cfg(_sc)  # clamp/sanitise
-            log_order(f"SIMPLE % -> Target {state['simple_config']['target_pct']:g}% · Range/2nd {state['simple_config']['target_pct_small']:g}% · SL {state['simple_config']['sl_pct']:g}%")
+            state["max_trades"]=state["simple_config"]["max_trades_live"]; state.setdefault("risk",{})["max_trades_day"]=state["max_trades"]
+            log_order(f"SIMPLE -> Target {state['simple_config']['target_pct']:g}% · Range/2nd {state['simple_config']['target_pct_small']:g}% · SL {state['simple_config']['sl_pct']:g}% · History max {state['simple_config']['max_trades_history'] or 'unlimited'} · Live max {state['simple_config']['max_trades_live'] or 'unlimited'} · Entry till {state['simple_config']['entry_until']}")
             if dhan_client["api"]:
                 threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
             return jsonify({"ok": True, "simple_config": state["simple_config"]})
@@ -2715,7 +2731,7 @@ HTML += '<div id="smiPaneWrap" style="border-top:1px dashed #334155;margin-top:4
 HTML += '<div style="font-size:10px;font-weight:800;color:#f59e0b;padding-left:10px">SMI BARS - <span style="color:#10b981">GREEN = CALL</span> / <span style="color:#ef4444">RED = PUT</span> - &#9670; = VOLUME SPIKE (x = multiple) &nbsp;<span id="smiLbl" style="color:var(--sub)"></span></div>'
 HTML += '<canvas id="smiCv" height="110"></canvas></div></div>'
 HTML += '<div id="simpleRule" style="font-size:13px;font-weight:900;text-align:center;margin-top:6px;padding:7px;border-radius:6px;background:var(--bar)">SIMPLE RULE: WAIT</div>'
-HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>TS&gt;0 priority · dot continue optional</span><span>Target %</span><input id="simpleTgtPct" type="number" value="10" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>Range/2nd %</span><input id="simpleTgtSmallPct" type="number" value="5" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>SL %</span><input id="simpleSlPct" type="number" value="8" min="0.5" max="30" step="0.5" style="width:52px" onchange="saveSimpleCfg()"></div>'
+HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>TS&gt;0 priority · dot continue optional</span><span>Target %</span><input id="simpleTgtPct" type="number" value="10" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>Range/2nd %</span><input id="simpleTgtSmallPct" type="number" value="5" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>SL %</span><input id="simpleSlPct" type="number" value="8" min="0.5" max="30" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>Max History (0=∞)</span><input id="simpleMaxHist" type="number" value="0" min="0" max="100" step="1" style="width:52px" onchange="saveSimpleCfg()"><span>Max Live (0=∞)</span><input id="simpleMaxLive" type="number" value="3" min="0" max="100" step="1" style="width:52px" onchange="saveSimpleCfg()"><span>Entry Till</span><input id="simpleEntryUntil" type="time" value="15:15" min="09:15" max="15:29" style="width:86px" onchange="saveSimpleCfg()"></div>'
 HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>Manual POC (OptionStar):</span><span>CALL</span><input id="manualCePoc" type="number" min="0" step="0.05" placeholder="required" style="width:76px" onchange="saveManualPoc()"><span>PUT</span><input id="manualPePoc" type="number" min="0" step="0.05" placeholder="required" style="width:76px" onchange="saveManualPoc()"><button onclick="saveManualPoc()" style="background:#334155">Set POC</button><button onclick="clearManualPoc()" style="background:#7f1d1d">Clear POC</button><span id="manualPocStatus" style="color:var(--sub)">AUTO POC</span></div>'
 HTML += '<div id="dataWarn" style="display:none;background:#7c2d12;color:#ffedd5;padding:6px 12px;font-size:11px;font-weight:800;margin-top:4px"></div>'
 HTML += '<div id="dirBig" style="font-size:26px;font-weight:900;text-align:center;margin-top:6px">WAIT</div>'
@@ -2849,13 +2865,13 @@ async function saveCpr(){
   try{ await fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cpr_prev_high:h,cpr_prev_low:l,cpr_prev_close:c})}); }catch(e){}
 }
 async function saveSimpleCfg(){
-  const t=Number(document.getElementById('simpleTgtPct').value||10), s=Number(document.getElementById('simpleTgtSmallPct').value||5), sl=Number(document.getElementById('simpleSlPct').value||8);
-  try{ localStorage.setItem('ot_simple_cfg',JSON.stringify({t:t,s:s,sl:sl})); }catch(e){}
-  try{ await fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({simple_target_pct:t,simple_target_pct_small:s,simple_sl_pct:sl})}); }catch(e){}
+  const t=Number(document.getElementById('simpleTgtPct').value||10), s=Number(document.getElementById('simpleTgtSmallPct').value||5), sl=Number(document.getElementById('simpleSlPct').value||8), mh=Number(document.getElementById('simpleMaxHist').value||0), ml=Number(document.getElementById('simpleMaxLive').value||0), eu=document.getElementById('simpleEntryUntil').value||'15:15';
+  try{ localStorage.setItem('ot_simple_cfg',JSON.stringify({t:t,s:s,sl:sl,mh:mh,ml:ml,eu:eu})); }catch(e){}
+  try{ await fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({simple_target_pct:t,simple_target_pct_small:s,simple_sl_pct:sl,simple_max_trades_history:mh,simple_max_trades_live:ml,simple_entry_until:eu})}); }catch(e){}
 }
 (function(){ try{ const v=JSON.parse(localStorage.getItem('ot_simple_cfg')||'null');
-  if(v){ document.getElementById('simpleTgtPct').value=v.t??10; document.getElementById('simpleTgtSmallPct').value=v.s??5; document.getElementById('simpleSlPct').value=v.sl??8;
-    fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({simple_target_pct:v.t??10,simple_target_pct_small:v.s??5,simple_sl_pct:v.sl??8})}); }
+  if(v){ document.getElementById('simpleTgtPct').value=v.t??10; document.getElementById('simpleTgtSmallPct').value=v.s??5; document.getElementById('simpleSlPct').value=v.sl??8; document.getElementById('simpleMaxHist').value=v.mh??0; document.getElementById('simpleMaxLive').value=v.ml??3; document.getElementById('simpleEntryUntil').value=v.eu??'15:15';
+    fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({simple_target_pct:v.t??10,simple_target_pct_small:v.s??5,simple_sl_pct:v.sl??8,simple_max_trades_history:v.mh??0,simple_max_trades_live:v.ml??3,simple_entry_until:v.eu??'15:15'})}); }
 }catch(e){} })();
 
 let _pendingManualPoc=null; let _manualPocPostedKey=''; let _manualPocEditTs=0;
@@ -3445,7 +3461,7 @@ HTML += """
       else{ const _sv=JSON.parse(localStorage.getItem('ot_trade_history')||'null');
         if(_sv && _sv.key===_histKey && (_sv.history||[]).length){ _hist=_sv.history; _histSaved=true; } }
     }catch(e){}
-    document.getElementById('ledgerTitle').innerText='FULL-DAY TRADE HISTORY (09:15 replay'+(_histSaved?', saved snapshot':'')+') · '+_hist.length+' trades · Live budget '+(p.live_trades||0)+'/3 from '+(p.live_from||'09:15')+' · REPLAY = before live start, not counted in budget:';
+    document.getElementById('ledgerTitle').innerText='FULL-DAY TRADE HISTORY (09:15 replay'+(_histSaved?', saved snapshot':'')+') · '+_hist.length+' trades · Live budget '+(p.live_trades||0)+'/'+((p.max_trades_live===0)?'∞':(p.max_trades_live??3))+' · History max '+((p.max_trades_history===0)?'∞':(p.max_trades_history??0))+' · Entry till '+(p.entry_until||'15:15')+' from '+(p.live_from||'09:15')+' · REPLAY = before live start, not counted in budget:';
     document.getElementById('pnlBody').innerHTML = _hist.map(t=>'<tr><td>'+t.in_t+(t.replay?' <span style="color:#f59e0b;font-weight:800">REPLAY</span>':'')+'</td><td>'+t.out_t+'</td><td><b>'+t.side+'</b></td><td>Rs '+t.in_px+'</td><td>Rs '+t.out_px+'</td><td style="color:#10b981">Rs '+(t.target_px||'-')+(t.target_pct?' ('+t.target_pct+'%)':'')+'</td><td style="color:#f59e0b">Rs '+t.sl_px+' ('+t.sl_p+'p)</td><td style="color:'+(t.pts>=0?'#10b981':'#ef4444')+'"><b>'+(t.pts>=0?'+':'')+t.pts+'</b></td><td style="color:'+(t.rs>=0?'#10b981':'#ef4444')+'"><b>Rs '+t.rs+'</b></td><td>'+t.tag+(t.peak?('<br>Peak Rs '+t.peak+' | Trail Rs '+t.trail_sl+' | Locked '+(t.locked_pts>=0?'+':'')+t.locked_pts+'p (Rs '+t.locked_rs+')'):'')+'</td></tr>').join('') || '<tr><td colspan="10" style="color:var(--sub)">No trades yet today</td></tr>';
     document.getElementById('pills').innerHTML = (d.sig.pills||new Array()).map(x=>'<span class="pill" style="background:'+x.clr+'">'+x.t+' - '+x.txt+'</span>').join('');
     document.getElementById('logs').innerHTML = (d.order_logs||new Array()).join('<br>');
@@ -3557,7 +3573,7 @@ HTML += """
     [['manualCePoc',_mp.ce],['manualPePoc',_mp.pe]].forEach(([id,v])=>{ const el=document.getElementById(id); if(el&&document.activeElement!==el) el.value=(v>0?v:''); });
     const _mpSt=document.getElementById('manualPocStatus');
     if(_mpSt) _mpSt.innerText=(_mp.ce>0||_mp.pe>0)?('MANUAL POC ON: CALL '+(_mp.ce>0?_mp.ce:'auto')+' / PUT '+(_mp.pe>0?_mp.pe:'auto')):'AUTO POC (blank = auto)';
-    const _sc=d.simple_config||sr.config||{}; [['simpleTgtPct',_sc.target_pct],['simpleTgtSmallPct',_sc.target_pct_small],['simpleSlPct',_sc.sl_pct]].forEach(([id,v])=>{ const el=document.getElementById(id); if(el&&v!=null&&document.activeElement!==el) el.value=v; });
+    const _sc=d.simple_config||sr.config||{}; [['simpleTgtPct',_sc.target_pct],['simpleTgtSmallPct',_sc.target_pct_small],['simpleSlPct',_sc.sl_pct],['simpleMaxHist',_sc.max_trades_history],['simpleMaxLive',_sc.max_trades_live],['simpleEntryUntil',_sc.entry_until]].forEach(([id,v])=>{ const el=document.getElementById(id); if(el&&v!=null&&document.activeElement!==el) el.value=v; });
     srEl.style.color=sr.strong_dir===1?'#10b981':(sr.strong_dir===-1?'#ef4444':'#94a3b8');
     const dw=document.getElementById('dataWarn'); const dwTxt=d.data_warning||((ph.data_quality||{}).warning||'');
     if(dwTxt){dw.style.display='block';dw.innerText='⚠️ '+dwTxt;}else dw.style.display='none';
