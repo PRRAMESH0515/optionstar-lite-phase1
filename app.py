@@ -841,10 +841,12 @@ def compute_cvd_alert(bars):
                 "ce": latest.get("ce"), "pe": latest.get("pe")})
     return out
 
-def compute_retest_alert(legs, minute=""):
-    """POC/VWAP retest flash (Ramesh 30 Dec): CE or PE LTP within
-    max(3 pts, 2% of level) of its POC or VWAP -> top blinking banner,
-    e.g. "PUT approaching POC 123.00 retest". CALL = green, PUT = red.
+def compute_retest_alert(legs, minute="", prev_legs=None):
+    """POC/VWAP alert ONLY (Ramesh 31 Dec 13:13): POC is optional
+    intimation, never an entry/START validation. Price below POC =
+    discounted, entry allowed. Alert when LTP touches POC (within
+    max(3 pts, 2%)) or crosses POC vs prev close; VWAP retest as before.
+    CALL = green, PUT = red.
     Closest level (distance / band) wins the banner; all near levels
     are kept in `alerts`. No-spam: the id is stable inside each
     5-minute clock bucket for the same leg+kind+level (rounded), so a
@@ -877,7 +879,9 @@ def compute_retest_alert(legs, minute=""):
                 continue
             threshold = max(3.0, level * 0.02)
             distance = abs(ltp - level)
-            if distance > threshold:
+            _prev = float((prev_legs or {}).get(leg + "_last", 0) or 0)
+            crossed = bool(kind == "poc" and _prev > 0 and (_prev - level) * (ltp - level) < 0)
+            if distance > threshold and not crossed:
                 continue
             side = "above" if ltp >= level else "below"
             alerts.append({
@@ -886,12 +890,18 @@ def compute_retest_alert(legs, minute=""):
                 "distance_pts": round(distance, 2),
                 "distance_pct": round(distance / level * 100.0, 2),
                 "threshold_pts": round(threshold, 2),
-                "side": side, "colour": colours[leg],
-                "ratio": distance / threshold if threshold else 1.0,
-                "id": "%s-%s-%d-%s" % (leg, kind, round(level), bucket),
-                "message": "%s %s approaching %s %.2f retest · LTP %.2f (%.2f pts %s)"
-                           % (icons[leg], names[leg], kind.upper(), level,
-                              ltp, distance, side),
+                "side": side, "colour": colours[leg], "crossed": crossed,
+                "touch": bool(distance <= threshold),
+                "discounted": bool(kind == "poc" and ltp < level),
+                "ratio": 0.0 if crossed else (distance / threshold if threshold else 1.0),
+                "id": "%s-%s-%s-%d-%s" % (leg, kind, "cross" if crossed else side, round(level), bucket),
+                "message": ("%s %s POC %.2f %s · LTP %.2f%s - alert only, entry allowed"
+                            % (icons[leg], names[leg], level,
+                               "CROSSED " + ("UP" if ltp > level else "DOWN") if crossed else "TOUCH",
+                               ltp, " (discounted below POC)" if ltp < level else "")
+                            if kind == "poc" else
+                            "%s %s approaching %s %.2f retest · LTP %.2f (%.2f pts %s)"
+                            % (icons[leg], names[leg], kind.upper(), level, ltp, distance, side)),
             })
     if not alerts:
         return empty
@@ -904,6 +914,8 @@ def compute_retest_alert(legs, minute=""):
                 "distance_pct": top["distance_pct"],
                 "threshold_pts": top["threshold_pts"], "side": top["side"],
                 "colour": top["colour"], "message": top["message"],
+                "crossed": top.get("crossed", False), "touch": top.get("touch", False),
+                "discounted": top.get("discounted", False),
                 "alerts": alerts})
     return out
 
@@ -1436,21 +1448,19 @@ def _fetch_prev_day_ohlc(api, idx, cfg):
     return None
 
 
-# --- Ramesh SIMPLE RULE (31 Dec): observe only 4 charts -------------------
+# --- Ramesh SIMPLE RULE (31 Dec 13:23): buy = 2 conditions only ----------
 # 1) Price chart: chosen leg price crossed above other leg (cross state,
-#    fresh cross or held). POC/VWAP shown, not entry gate (31 Dec:
-#    session VWAP/POC blocked Sensex PE rise till 286).
-# 2) TS chart: TS > 0 is PRIORITY (no entry if TS<=0, whatever STR/
-#    price/Gamma say) and TS above other leg. Continue dot (TS>0
-#    streak >=3) is OPTIONAL confirmation only, NOT required (31 Dec).
-# 3) STR chart: STR leg > 0. Our STR is signed oscillator (CE-PE):
-#    ce_str = str_zero, pe_str = -str_zero (approx, not OptionStar exact).
-# 4) GammaScalper: gamma leg > 0 to enter; EXIT when gamma changes
-#    against held leg for 2 confirmed bars. Gamma approx = smoothed
-#    TS-dominance oscillator clamped +/-15 (OptionStar formula unknown).
-# Target % configurable (default 10%; range-bound or 2nd+ trade
-# default 5%). SL % configurable (default 8%): swing-low preferred
-# if sensibly below entry, else entry x (1 - sl_pct/100).
+#    fresh cross or held).
+# 2) TS chart: TS leg > 0. Continue dot (TS>0 streak >=3) is OPTIONAL
+#    confirmation only, NOT required.
+# STR: OPTIONAL/display only, NOT a gate - STR can cross very late,
+#    by then price has already moved (Ramesh 31 Dec 13:23).
+# GammaScalper: REMOVED from entry AND exit (exit is % based already);
+#    gamma value still computed/shown on chart for observation only.
+# POC/VWAP: alert/display only, never a gate (below POC = discounted).
+# Exit % only: Target % configurable (default 10%; range-bound or 2nd+
+# trade default 5%), SL % configurable (default 8%): entry x
+# (1 - sl_pct/100). No swing/gamma exit. EOD force-exit after entry_until.
 def _simple_cfg(cfg=None):
     """Sanitised simple-rule % config; defaults 10 / 5 / 8."""
     src = cfg if isinstance(cfg, dict) else state.get("simple_config", {})
@@ -1504,15 +1514,15 @@ def _manual_poc_restore(index=None, strike=None, exp=None):
     state["manual_poc"]=mp
     return mp
 def _poc_guard(manual_poc=None):
-    """Manual OptionStar POC is REQUIRED for any signal/trade (31 Dec
-    signal mismatch: candle POC 188/104 produced CE trades on wrong
-    strike while manual 220.75/262 PE was correct). Candle/tick POC is
-    display/reference only; missing either leg = WAIT, zero trades
-    (history + live), even before START / while STOPPED."""
+    """POC OPTIONAL, alert only (Ramesh 31 Dec 13:13): manual POC
+    missing/stale/zero never blocks START, signal or trade. Price
+    below POC = discounted, entry allowed; POC only intimates on
+    touch/cross (retest_alert). Kept for API compatibility; ok=True
+    always. Wrong-strike parity guard remains separate."""
     mp=_manual_poc(manual_poc)
     missing=[leg for leg in ("ce","pe") if mp[leg]<=0]
-    reason="" if not missing else "MANUAL POC REQUIRED: enter OptionStar CALL + PUT POC, click Set POC - no candle-POC trades"
-    return {"ok": not missing, "missing": missing, "manual_poc": mp, "reason": reason}
+    return {"ok": True, "missing": missing, "manual_poc": mp, "reason": "",
+            "optional": True, "alert_only": True}
 def _parity_guard(ce_px, pe_px, spot, strike, step=0):
     """Put-call parity identity check: (CE-PE) ~= (spot-strike).
     Data from a neighbouring strike is offset by ~one step
@@ -1578,7 +1588,7 @@ def _clear_stale_data(reason, ctx=None):
         "str_zero":{"value":0.0,"label":"WAIT","series":list()},"poc_history":list(),
         "ce_last":0.0,"pe_last":0.0,"ce_poc":0.0,"pe_poc":0.0,"ce_vwap":0.0,"pe_vwap":0.0,
         "legs":{"ce_last":0.0,"pe_last":0.0,"ce_poc":0.0,"pe_poc":0.0,"ce_vwap":0.0,"pe_vwap":0.0},
-        "poc_method":{"ce":"manual-required","pe":"manual-required"},
+        "poc_method":{"ce":"candle","pe":"candle"},
         "manual_poc":_manual_poc(),"poc_auto":{"ce":0.0,"pe":0.0},"strike_table":list(),
         "power":{"call_power":0,"put_power":0,"sentiment":"Neutral","history":list()},
         "cvd":{"ce":0,"pe":0,"ce_change_5":0,"pe_change_5":0,"signal_label":"WAIT"},
@@ -1591,7 +1601,7 @@ def _simple_series(bars, manual_poc=None):
     bars=[b for b in (bars or []) if float(b.get("cc",0) or 0)>0 and float(b.get("pc",0) or 0)>0]
     if not bars: return []
     _mpoc=_manual_poc(manual_poc)  # manual POC (OptionStar) overrides auto
-    _pguard=_poc_guard(_mpoc)  # both legs required; candle POC never trades
+    _pguard=_poc_guard(_mpoc)  # POC optional alert-only, never gates entry
     str_series=compute_str_zero(bars)["series"]
     # compute_str_zero series may be shorter if bars filtered differently; align tail
     str_vals=[x["value"] for x in str_series]
@@ -1640,8 +1650,10 @@ def _simple_series(bars, manual_poc=None):
         pe_pocd=max(-10.0,min(10.0,(pc-_pe_poc_eff)/_pe_poc_eff*100.0)) if _pe_poc_eff else 0.0
         ce_body=((cc-co)/co*100.0) if co else 0.0
         pe_body=((pc-po)/po*100.0) if po else 0.0
-        ce_pct=0.45*ce_dist+0.85*ce_mom+0.45*ce_pocd+0.5*ce_body
-        pe_pct=0.45*pe_dist+0.85*pe_mom+0.45*pe_pocd+0.5*pe_body
+        # POC excluded from TS (alert only; stale manual POC must not
+        # distort signal). Momentum carries the POC-bounce reclaim.
+        ce_pct=0.45*ce_dist+1.0*ce_mom+0.5*ce_body
+        pe_pct=0.45*pe_dist+1.0*pe_mom+0.5*pe_body
         alpha=0.50 if i<60 else 0.30
         ce_sm=alpha*ce_pct+(1-alpha)*ce_sm  # seed 0: first expiry bar must not poison EMA
         pe_sm=alpha*pe_pct+(1-alpha)*pe_sm
@@ -1656,7 +1668,7 @@ def _simple_series(bars, manual_poc=None):
         gamma_raw=max(-15.0,min(15.0,(ce_ts-pe_ts)/7.0))
         _ga=0.60 if i<60 else 0.35
         gamma_ema=_ga*gamma_raw+(1-_ga)*(gamma_ema or 0.0)
-        _str_raw=0.45*(ce_dist-pe_dist)+0.85*(ce_mom-pe_mom)+0.45*(ce_pocd-pe_pocd)
+        _str_raw=0.45*(ce_dist-pe_dist)+1.0*(ce_mom-pe_mom)  # POC alert-only, excluded
         _sa=0.55 if i<60 else 0.30
         str_ema=_sa*_str_raw+(1-_sa)*(str_ema or 0.0)
         str_v=str_ema
@@ -1676,15 +1688,15 @@ def _simple_series(bars, manual_poc=None):
         #    (open-spike VWAP distortion), cap POC+18% - entry is at
         #    reclaim near POC, not extended chase (no recent touch =
         #    path B closed, so 12:06-style chase stays blocked).
-        ce_bounce=bool(ce_touch_age<=10 and cc>_ce_poc_eff and cc>=ce_vw*0.92 and cc<=_ce_poc_eff*1.18)
-        pe_bounce=bool(pe_touch_age<=10 and pc>_pe_poc_eff and pc>=pe_vw*0.92 and pc<=_pe_poc_eff*1.18)
-        ce_strong=bool(_pguard["ok"] and str_v>0 and ce_ts>0 and ce_ts>pe_ts and cc>pc and gamma_ema>0
-                       and ((cc>=ce_vw*0.99 and cc>_ce_poc_eff and cc<=ce_vw*1.08 and cc<=_ce_poc_eff*1.10) or ce_bounce)
-                       and (cc>=co or cc>_prev_cc))
-        pe_strong=bool(_pguard["ok"] and str_v<0 and pe_ts>0 and pe_ts>ce_ts and pc>cc and gamma_ema<0
-                       and ((pc>=pe_vw*0.99 and pc>_pe_poc_eff and pc<=pe_vw*1.08 and pc<=_pe_poc_eff*1.10) or pe_bounce)
-                       and (pc>=po or pc>_prev_pc))
-        # both cannot be strong (price/gamma opposite); keep stronger TS if data glitch
+        ce_bounce=bool(ce_touch_age<=10 and cc>_ce_poc_eff)  # info only
+        pe_bounce=bool(pe_touch_age<=10 and pc>_pe_poc_eff)  # info only
+        # ENTRY = 2 conditions only (31 Dec 13:23): price cross above
+        # other leg + TS leg > 0. STR optional (crosses late, no gate),
+        # Gamma removed, no POC/VWAP/extended validation: below POC =
+        # discounted, entry allowed; spike far above stale POC allowed.
+        ce_strong=bool(ce_ts>0 and cc>pc)
+        pe_strong=bool(pe_ts>0 and pc>cc)
+        # both cannot be strong (price cross opposite); keep stronger TS if data glitch
         if ce_strong and pe_strong:
             if ce_ts>=pe_ts: pe_strong=False
             else: ce_strong=False
@@ -1701,8 +1713,15 @@ def _simple_series(bars, manual_poc=None):
             "ce_vwap":round(ce_vw,2),"pe_vwap":round(pe_vw,2),
             "range_bound":range_bound,"recent_crosses":recent_crosses,
             "ce_bounce":ce_bounce,"pe_bounce":pe_bounce,
+            "ce_poc_touch":bool(_ce_poc_eff and cl<=_ce_poc_eff<=ch),
+            "pe_poc_touch":bool(_pe_poc_eff and pl<=_pe_poc_eff<=ph),
+            "ce_poc_cross":bool(_ce_poc_eff and i and (_prev_cc-_ce_poc_eff)*(cc-_ce_poc_eff)<0),
+            "pe_poc_cross":bool(_pe_poc_eff and i and (_prev_pc-_pe_poc_eff)*(pc-_pe_poc_eff)<0),
+            "ce_discounted":bool(_ce_poc_eff and cc<_ce_poc_eff),
+            "pe_discounted":bool(_pe_poc_eff and pc<_pe_poc_eff),
             "ce_touch_age":ce_touch_age,"pe_touch_age":pe_touch_age,
             "ce_strong":ce_strong,"pe_strong":pe_strong,
+            "ce_str_ok":bool(str_v>0),"pe_str_ok":bool(str_v<0),  # STR info only, not a gate
             "poc_guard_ok":_pguard["ok"],"poc_missing":_pguard["missing"],
             "strong_dir":1 if ce_strong else (-1 if pe_strong else 0)})
     return out
@@ -1712,7 +1731,7 @@ def compute_simple_rule(bars, trades_today=0, cfg=None, manual_poc=None):
     series=_simple_series(bars, manual_poc=_mpoc)
     if not series:
         _pg=_poc_guard(_mpoc)
-        return {"label":"WAIT","strong_dir":0,"range_bound":False,"target_pct_next":cfg["target_pct"],"config":cfg,"manual_poc":_mpoc,"poc_guard":_pg,"blocked_reason":_pg["reason"],"ts_priority":True,"dot_optional":True,"ce":{},"pe":{},"series":[]}
+        return {"label":"WAIT","strong_dir":0,"range_bound":False,"target_pct_next":cfg["target_pct"],"config":cfg,"manual_poc":_mpoc,"poc_guard":_pg,"blocked_reason":_pg["reason"],"ts_priority":True,"dot_optional":True,"str_optional":True,"gamma_gate":False,"ce":{},"pe":{},"series":[]}
     last=series[-1]; b=bars[-1]
     target_pct=cfg["target_pct_small"] if (last["range_bound"] or int(trades_today or 0)>=1) else cfg["target_pct"]
     label="STRONG CE BUY" if last["strong_dir"]==1 else ("STRONG PE BUY" if last["strong_dir"]==-1 else "WAIT")
@@ -1720,24 +1739,18 @@ def compute_simple_rule(bars, trades_today=0, cfg=None, manual_poc=None):
     return {"label":label,"strong_dir":last["strong_dir"],"range_bound":last["range_bound"],
         "target_pct_next":target_pct,"recent_crosses":last["recent_crosses"],"config":cfg,"manual_poc":_mpoc,
         "poc_guard":_pg,"blocked_reason":_pg["reason"],
-        "ts_priority":True,"dot_optional":True,
+        "ts_priority":True,"dot_optional":True,"str_optional":True,"gamma_gate":False,
         "ce":{"price":round(float(b["cc"]),2),"str":last["ce_str"],"ts":last["ce_ts"],"ts_streak":last["ce_ts_streak"],"dot_continue":last["ce_ts_streak"]>=3,"gamma":last["gamma_ce"],"poc":last["ce_poc"],"poc_auto":last.get("ce_poc_auto",0),"poc_manual":last.get("ce_poc_manual",False),"vwap":last["ce_vwap"],"price_cross":bool(float(b["cc"])>float(b["pc"])),"above_vwap_poc":last.get("ce_above_vwap_poc",False),"extended":last.get("ce_extended",False),"strong":last["ce_strong"]},
         "pe":{"price":round(float(b["pc"]),2),"str":last["pe_str"],"ts":last["pe_ts"],"ts_streak":last["pe_ts_streak"],"dot_continue":last["pe_ts_streak"]>=3,"gamma":last["gamma_pe"],"poc":last["pe_poc"],"poc_auto":last.get("pe_poc_auto",0),"poc_manual":last.get("pe_poc_manual",False),"vwap":last["pe_vwap"],"price_cross":bool(float(b["pc"])>float(b["cc"])),"above_vwap_poc":last.get("pe_above_vwap_poc",False),"extended":last.get("pe_extended",False),"strong":last["pe_strong"]},
         "series":series[-60:],
-        "rule":f"TS>0 priority (dot continue optional) + STR>0 + price cross + price>VWAP/POC (not extended) + Gamma>0 = STRONG BUY; Gamma change exit; Target {cfg['target_pct']:g}% (range/2nd {cfg['target_pct_small']:g}%); SL swing/{cfg['sl_pct']:g}%"}
+        "rule":f"Price cross other + TS>0 = STRONG BUY (STR optional/late, no gate; Gamma removed; POC alert only, below POC discounted); Exit % only: Target {cfg['target_pct']:g}% (range/2nd {cfg['target_pct_small']:g}%), SL {cfg['sl_pct']:g}%"}
 
-def _simple_sl(entry_px, lows, sl_pct=8.0):
-    """Swing-low SL preferred if sensibly below entry, else sl_pct% SL.
-    Swing accepted when its distance is 0.4x..1x+2pts of sl_pct
-    (default 8% -> ~3.2-10% below entry, as before)."""
+def _simple_sl(entry_px, lows=None, sl_pct=8.0):
+    """SL % only (31 Dec 13:23): entry x (1 - sl_pct/100). Swing-low
+    SL removed with Gamma exit; `lows` kept for call compatibility."""
     if entry_px<=0: return 0.0,"initial"
     try: sl_pct=max(0.5,min(30.0,float(sl_pct)))
     except Exception: sl_pct=8.0
-    recent=[float(x) for x in (lows or [])[-7:] if float(x or 0)>0]
-    if recent:
-        swing=min(recent); cand=round(swing-max(2.0,swing*0.01),2)
-        if entry_px*(1-(sl_pct+2.0)/100.0) <= cand <= entry_px*(1-max(1.0,sl_pct*0.4)/100.0):
-            return cand,"swing"
     return round(entry_px*(1-sl_pct/100.0),2),f"percent_{sl_pct:g}"
 
 def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
@@ -1845,14 +1858,14 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
     _simple=compute_simple_rule(bars, cfg=simple_cfg, manual_poc=_mpoc)
     _pguard=_poc_guard(_mpoc)
     _parity_g=_parity_guard(_ce_last,_pe_last,spot,selected_strike,step)
-    _parity=_parity_g["parity_residual"]; _dq_warn=_parity_g["warning"] or _pguard["reason"]
-    if _parity_g["blocked"] or not _pguard["ok"]:
-        direction="WAIT"  # no directional signal on wrong-strike / candle-POC data
+    _parity=_parity_g["parity_residual"]; _dq_warn=_parity_g["warning"]  # POC optional: never a warning/block
+    if _parity_g["blocked"]:
+        direction="WAIT"  # no directional signal on wrong-strike data only
         _simple=dict(_simple); _simple["label"]="WAIT"; _simple["strong_dir"]=0
         _simple["blocked_reason"]=_dq_warn
     return {"direction":direction,"simple_rule":_simple,
             "data_quality":{"parity_residual":_parity,"warning":_dq_warn,
-                            "blocked":bool(_parity_g["blocked"] or not _pguard["ok"]),
+                            "blocked":bool(_parity_g["blocked"]),
                             "parity_blocked":_parity_g["blocked"],"parity_threshold":_parity_g["threshold"],
                             "poc_guard":_pguard},"straddle":straddle,"multitrend":multitrend,
             "market_trend":market,"msv":msv,"str_zero":str_zero,
@@ -1862,7 +1875,7 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
             "ce_vwap":legs["ce_vwap"],"pe_vwap":legs["pe_vwap"],"legs":legs,
             "strike_table":strike_table,"power":power,"cvd":_cvd,
             "cvd_alert":_cvd_alert,
-            "retest_alert":compute_retest_alert(legs, minute),
+            "retest_alert":compute_retest_alert(legs, minute, prev_legs={"ce_last":float(bars[-2].get("cc",0) or 0) if len(bars)>1 else 0,"pe_last":float(bars[-2].get("pc",0) or 0) if len(bars)>1 else 0}),
             "smi":(dict(compute_smi(bars, legs, power), enabled=True) if smi_enabled else {"enabled":False,"value":0.0,"bias":0.0,"bias_ema":0.0,"bias_pct":0,"call_share":50.0,"put_share":50.0,"volume_multiple":1.0,"diamond":False,"diamond_dir":0,"recent_diamond_dir":0,"diamond_age":None,"diamond_time":"","diamond_multiple":0.0,"strong_dir":0,"label":"WAIT","hold_dir":0,"bar_dir":0,"persistent_dir":0,"streak_dir":0,"streak":0,"series":[]}),
             "cpr":cpr or compute_cpr(spot=spot),
             "poc_method":poc_method,"manual_poc":_mpoc,"poc_auto":_poc_auto,
@@ -1930,11 +1943,12 @@ def swing_trail_sl(lows, entry_idx=0, entry_px=0.0, peak_px=0.0, step_trail_px=0
 def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step=0, context=None):
     """Ramesh SIMPLE RULE only (31 Dec). Paper replay; live follows sig.
 
-    Entry (confirmed bar, transition into strong, cooldown 5 bars):
-      TS leg >0 PRIORITY (continue dot/streak optional, not required)
-      + STR leg >0 + price crossed above other leg + Gamma leg >0.
-    Exit: target cfg% (default 10%; range/2nd default 5%), swing/SL cfg%,
-      Gamma change against held leg 2 confirmed bars, or 15:15 EOD.
+    Entry (confirmed bar, transition into strong, cooldown 2 bars):
+      price crossed above other leg + TS leg >0 ONLY (31 Dec 13:23).
+      STR optional/display (crosses late, not a gate), Gamma removed,
+      continue dot/streak optional, POC alert only.
+    Exit % only: target cfg% (default 10%; range/2nd default 5%) or
+      SL cfg% (default 8%), or EOD force-exit after entry_until.
     History/replay: configurable max (default 0=unlimited) entries until entry_until (default 15:15). Live risk separate: configurable max live (default 3, 0=unlimited), stop 2 consecutive losses, -2500.
     Old ORB/SMI/VWAP-break entries/exits removed from trade logic.
 
@@ -1950,8 +1964,8 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
         return state["sig"], state["pnl"]
     _pguard=_poc_guard(state.get("manual_poc"))
     _parity_g=_parity_guard(bars[-1].get("cc"),bars[-1].get("pc"),spot,strike,step or (100 if is_sensex else 50))
-    _guard_reason=_parity_g["warning"] if _parity_g["blocked"] else _pguard["reason"]
-    _guard_blocked=bool(_parity_g["blocked"] or not _pguard["ok"])
+    _guard_reason=_parity_g["warning"] if _parity_g["blocked"] else ""
+    _guard_blocked=bool(_parity_g["blocked"])  # POC optional alert-only
     series=_simple_series(bars, manual_poc=state.get("manual_poc"))
     # align series to bars (series filters zero legs; normally same length)
     if len(series)<len(bars):
@@ -1965,7 +1979,6 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
     swing_low_px=swing_sl_px=0.0
     pills=[]; markers=[]; closed=[]
     ce_l_h=[]; pe_l_h=[]
-    gamma_against=0
     episode_lock_dir=0  # after exit, same-dir re-entry after TS<=0 reset OR POC/VWAP retest
     retest_since_exit=False; strong_onset_idx=-100; strong_onset_dir=0
     last_idx=len(bars)-1
@@ -1988,27 +2001,17 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
             held_hi=ch if active_dir==1 else ph
             held_lo=cl if active_dir==1 else pl
             peak_px=max(peak_px,held_hi)
-            # swing ratchet only above entry (profit lock), close-below exit
-            lows=ce_l_h if active_dir==1 else pe_l_h
-            sw_lo,sw_sl=swing_trail_sl(lows,entry_idx,entry_px,peak_px,0.0)
-            if sw_sl>sl_px:
-                swing_low_px,swing_sl_px=sw_lo,sw_sl; sl_px=sw_sl; sl_source="swing_trail"
-            gamma_held=pt["gamma_ce"] if active_dir==1 else pt["gamma_pe"]
-            gamma_against=gamma_against+1 if gamma_held<0 else 0
-            bars_held=i-entry_idx
+            # Exit % only: no swing-trail ratchet, no Gamma exit.
             target_hit=held_hi>=target_px>0
             # SL on CLOSE/live price, not wick low: expiry 1m ranges are
             # huge (31 Dec Sensex PE entry 270, 10:28 wick low 248 but
             # close 258, target hit 10:31). Target keeps high-touch.
             sl_hit=held_px<=sl_px
-            gamma_exit=gamma_against>=2 and bars_held>=2
-            if eod or target_hit or sl_hit or gamma_exit:
+            if eod or target_hit or sl_hit:
                 if target_hit and not sl_hit:
                     ex_px=target_px; reason=f"target_{target_pct:g}pct"; tag=f"🎯 TARGET {target_pct:g}%"
                 elif sl_hit:
-                    ex_px=sl_px; reason="swing_sl" if sl_source.startswith("swing") else "percent_sl"; tag="🛑 SL"
-                elif gamma_exit:
-                    ex_px=held_px; reason="gamma_change"; tag="⚡ GAMMA CHANGE EXIT"
+                    ex_px=sl_px; reason="percent_sl"; tag="🛑 SL"
                 else:
                     ex_px=held_px; reason="eod_1515"; tag="⏰ 3:15 EXIT"
                 last_exit_reason=reason; pts=round(ex_px-entry_px,2)
@@ -2024,14 +2027,14 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
                     pills.append({"t":ts,"txt":f"{tag} @ ₹{ex_px:.2f} ({pts:+.1f})","clr":"#16a34a" if pts>=0 else "#dc2626"})
                 markers.append({"idx":i,"px":round(ex_px,2),"lbl":f"✖ {pts:+.0f}","clr":"#eab308","above":True,"entry":entry_px,"sl":sl_px,"t":ts})
                 episode_lock_dir=active_dir; retest_since_exit=False
-                active_dir=0; last_exit_idx=i; gamma_against=0
+                active_dir=0; last_exit_idx=i
                 continue
         # episode reset: TS of locked direction back <=0
         if episode_lock_dir==1 and pt.get("ce_ts",0)<=0: episode_lock_dir=0
         if episode_lock_dir==-1 and pt.get("pe_ts",0)<=0: episode_lock_dir=0
         # retest since exit: held-leg price came back near POC/VWAP
-        if episode_lock_dir==1 and pt.get("ce_poc") and cc<=max(pt["ce_poc"],pt.get("ce_vwap",0))*1.03: retest_since_exit=True
-        if episode_lock_dir==-1 and pt.get("pe_poc") and pc<=max(pt["pe_poc"],pt.get("pe_vwap",0))*1.03: retest_since_exit=True
+        if episode_lock_dir==1 and pt.get("ce_vwap") and cc<=pt["ce_vwap"]*1.03: retest_since_exit=True
+        if episode_lock_dir==-1 and pt.get("pe_vwap") and pc<=pt["pe_vwap"]*1.03: retest_since_exit=True
         if pt["strong_dir"]!=0 and pt["strong_dir"]!=strong_onset_dir:
             strong_onset_dir=pt["strong_dir"]; strong_onset_idx=i
         elif pt["strong_dir"]==0:
@@ -2060,7 +2063,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
             _fresh=(i-strong_onset_idx<=5)  # onset may precede cooldown/budget release
             _retest_entry=bool(episode_lock_dir==pt["strong_dir"] and retest_since_exit)
             want=pt["strong_dir"] if ((pt["strong_dir"]!=prev_dir or _at_start) and (_fresh or _retest_entry or _at_start)) else 0
-            if _guard_blocked: want=0  # manual POC missing / wrong-strike parity: zero trades
+            if _guard_blocked: want=0  # wrong-strike parity only; POC never blocks
             if want!=0 and want==episode_lock_dir and not retest_since_exit: want=0
             if risk_ok and want!=0:
                 target_pct=_cfg["target_pct_small"] if (pt["range_bound"] or _phase_trades>=1) else _cfg["target_pct"]
@@ -2074,7 +2077,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
                     if _replay_phase: replay_trades+=1
                     else: trades_cnt+=1
                     peak_px=entry_px; entry_t=ts; entry_idx=i; entry_mins=mins
-                    swing_low_px=swing_sl_px=0.0; gamma_against=0; retest_since_exit=False
+                    swing_low_px=swing_sl_px=0.0; retest_since_exit=False
                     lbl="STRONG CE BUY" if want==1 else "STRONG PE BUY"
                     pills.append({"t":ts,"txt":f"▲ {lbl} ₹{entry_px:.2f} | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source})","clr":"#059669" if want==1 else "#dc2626"})
                     markers.append({"idx":i,"px":entry_px,"lbl":f"▲ {'CE' if want==1 else 'PE'} STRONG","clr":"#059669" if want==1 else "#dc2626","above":False,"entry":entry_px,"sl":sl_px,"t":ts})
@@ -2084,15 +2087,15 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
         peak_px=max(peak_px,float(last_b.get("ch",last_b["cc"]) if active_dir==1 else last_b.get("ph",last_b["pc"])))
     locked_pts=round(sl_px-entry_px,2) if active_dir else 0.0
     if active_dir==1:
-        st_txt=f"🔥 STRONG CE BUY @ ₹{entry_px:.2f} ({open_pts:+.1f}p) | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source}) | Gamma exit on change"
+        st_txt=f"🔥 STRONG CE BUY @ ₹{entry_px:.2f} ({open_pts:+.1f}p) | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source}) | Exit % only"
         st_bg="#059669"
     elif active_dir==-1:
-        st_txt=f"🔥 STRONG PE BUY @ ₹{entry_px:.2f} ({open_pts:+.1f}p) | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source}) | Gamma exit on change"
+        st_txt=f"🔥 STRONG PE BUY @ ₹{entry_px:.2f} ({open_pts:+.1f}p) | Target {target_pct:g}% ₹{target_px:.2f} | SL ₹{sl_px:.2f} ({sl_source}) | Exit % only"
         st_bg="#dc2626"
     else:
         nxt=_cfg["target_pct_small"] if (last_pt.get("range_bound") or trades_cnt>=1) else _cfg["target_pct"]
         st_txt=(f"⏸ WAIT [{_guard_reason}] · Live ({trades_cnt}/{'∞' if _cfg['max_trades_live']==0 else _cfg['max_trades_live']}) · History {hist_trades} trades" if _guard_blocked else
-                f"⏸ WAIT [SIMPLE: TS>0 priority (dot optional) + STR>0 + Price cross + >VWAP/POC not extended + Gamma>0 · Target {nxt:g}% · SL {_cfg['sl_pct']:g}% · Entry till {_cfg['entry_until']}] · Live ({trades_cnt}/{'∞' if _cfg['max_trades_live']==0 else _cfg['max_trades_live']}) · History {hist_trades}/{'∞' if _cfg['max_trades_history']==0 else _cfg['max_trades_history']} trades")
+                f"⏸ WAIT [SIMPLE: Price cross other + TS>0 only (STR optional, Gamma removed, POC alert only) · Target {nxt:g}% · SL {_cfg['sl_pct']:g}% · Entry till {_cfg['entry_until']}] · Live ({trades_cnt}/{'∞' if _cfg['max_trades_live']==0 else _cfg['max_trades_live']}) · History {hist_trades}/{'∞' if _cfg['max_trades_history']==0 else _cfg['max_trades_history']} trades")
         st_bg="#334155"
     realized=round(sum(t["pts"] for t in closed),2); net_pts=round(realized+open_pts,2)
     hist=list(reversed(closed))
@@ -2130,7 +2133,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
         "smi_hold":False,"smi_strong_dir":0,"smi_label":"WAIT","profit_trail_active":False,
         "locked_pts":locked_pts,"locked_rs":round(locked_pts*lot_qty,0),
         "trail_next_step_sl":0.0,"trail_next_peak":0.0,
-        "trail_rule":f"Simple rule: TS>0 priority, dot optional; target {_cfg['target_pct']:g}% (range/2nd {_cfg['target_pct_small']:g}%), swing/{_cfg['sl_pct']:g}% SL, Gamma change exit, entries till {_cfg['entry_until']}",
+        "trail_rule":f"Simple rule: price cross other + TS>0 only (STR optional, Gamma removed); exit % only target {_cfg['target_pct']:g}% (range/2nd {_cfg['target_pct_small']:g}%), SL {_cfg['sl_pct']:g}%, entries till {_cfg['entry_until']}",
         "simple_config":_cfg,"manual_poc":_manual_poc(),
         "peak_profit_pts":round(peak_px-entry_px,2) if active_dir else 0.0,
         "ce_mid":0.0,"pe_mid":0.0,"orb_tgts":[round(target_px,2)] if active_dir else [],
@@ -2582,9 +2585,8 @@ def api_cfg():
                 log_order("⚠️ CLICK ▶️ START FIRST TO UNLOCK FROM STOP STATE")
                 return jsonify({"ok": False})
             if bool(d["auto_trade"]):
-                _pg=_poc_guard()
-                if not _pg["ok"] or not _ctx_matches(state.get("data_context")):
-                    _msg=_pg["reason"] or "STRIKE DATA NOT READY: wait for header/data match, then GO LIVE"
+                if not _ctx_matches(state.get("data_context")):  # POC optional, no block
+                    _msg="STRIKE DATA NOT READY: wait for header/data match, then GO LIVE"
                     log_order("⚠️ GO LIVE BLOCKED · "+_msg)
                     return jsonify({"ok": False, "error": _msg})
             state["auto_trade"] = bool(d["auto_trade"])
@@ -2692,7 +2694,7 @@ def api_cfg():
                     state["base_strike"]=_new_strike; state["base_spot"]=state.get("spot",0.0)
                 state["auto_strike"]=False; state["stopped"]=True; state["auto_trade"]=False
                 _manual_poc_restore(_new_index,_new_strike,_new_exp)
-                _clear_stale_data(f"LOADING {_new_index} {_new_strike or 'ATM'} {_new_exp} - old strike data cleared, enter manual POC",
+                _clear_stale_data(f"LOADING {_new_index} {_new_strike or 'ATM'} {_new_exp} - old strike data cleared",
                                   _data_ctx(_new_index,_new_strike,_new_exp,pending=True))
                 _load_args=(_new_index,_new_exp,_new_strike,True)
             elif _pending or not state.get("chart"):
@@ -2741,11 +2743,7 @@ def api_stop():
 @require_app_password
 def api_start():
     with lock:
-        _mp=_manual_poc(state.get("manual_poc"))
-        if _mp["ce"]<=0 or _mp["pe"]<=0:
-            _msg="MANUAL POC REQUIRED: enter OptionStar CALL + PUT POC, click Set POC, then START"
-            log_order("⚠️ START BLOCKED · "+_msg)
-            return jsonify({"ok": False, "error": _msg, "manual_poc": _mp})
+        _mp=_manual_poc(state.get("manual_poc"))  # POC optional alert-only: START never blocked on POC zero/stale
         if not int(state.get("selected_strike",0) or 0) or not _ctx_matches(state.get("data_context")):
             _msg="STRIKE DATA NOT READY: wait until header strike data loads (no mismatch), then START"
             log_order("⚠️ START BLOCKED · "+_msg)
@@ -2914,7 +2912,7 @@ HTML += '<div style="font-size:10px;font-weight:800;color:#f59e0b;padding-left:1
 HTML += '<canvas id="smiCv" height="110"></canvas></div></div>'
 HTML += '<div id="simpleRule" style="font-size:13px;font-weight:900;text-align:center;margin-top:6px;padding:7px;border-radius:6px;background:var(--bar)">SIMPLE RULE: WAIT</div>'
 HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>TS&gt;0 priority · dot continue optional</span><span>Target %</span><input id="simpleTgtPct" type="number" value="10" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>Range/2nd %</span><input id="simpleTgtSmallPct" type="number" value="5" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>SL %</span><input id="simpleSlPct" type="number" value="8" min="0.5" max="30" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>Max History (0=∞)</span><input id="simpleMaxHist" type="number" value="0" min="0" max="100" step="1" style="width:52px" onchange="saveSimpleCfg()"><span>Max Live (0=∞)</span><input id="simpleMaxLive" type="number" value="3" min="0" max="100" step="1" style="width:52px" onchange="saveSimpleCfg()"><span>Entry Till</span><input id="simpleEntryUntil" type="time" value="15:15" min="09:15" max="15:29" style="width:86px" onchange="saveSimpleCfg()"></div>'
-HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>Manual POC (OptionStar):</span><span>CALL</span><input id="manualCePoc" type="number" min="0" step="0.05" placeholder="required" style="width:76px" onchange="saveManualPoc()"><span>PUT</span><input id="manualPePoc" type="number" min="0" step="0.05" placeholder="required" style="width:76px" onchange="saveManualPoc()"><button onclick="saveManualPoc()" style="background:#334155">Set POC</button><button onclick="clearManualPoc()" style="background:#7f1d1d">Clear POC</button><span id="manualPocStatus" style="color:var(--sub)">AUTO POC</span></div>'
+HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>Manual POC optional alert only (OptionStar):</span><span>CALL</span><input id="manualCePoc" type="number" min="0" step="0.05" placeholder="optional" style="width:76px" onchange="saveManualPoc()"><span>PUT</span><input id="manualPePoc" type="number" min="0" step="0.05" placeholder="optional" style="width:76px" onchange="saveManualPoc()"><button onclick="saveManualPoc()" style="background:#334155">Set POC</button><button onclick="clearManualPoc()" style="background:#7f1d1d">Clear POC</button><span id="manualPocStatus" style="color:var(--sub)">AUTO POC</span></div>'
 HTML += '<div id="dataWarn" style="display:none;background:#7c2d12;color:#ffedd5;padding:6px 12px;font-size:11px;font-weight:800;margin-top:4px"></div>'
 HTML += '<div id="dirBig" style="font-size:26px;font-weight:900;text-align:center;margin-top:6px">WAIT</div>'
 HTML += '<div id="smiStrong" style="display:none">SMI: WAIT</div>'
@@ -3190,13 +3188,7 @@ async function toggleStopStart(){
     await fetch('/api/stop',{method:'POST'});
   } else {
     const ce=Number(document.getElementById('manualCePoc').value||0), pe=Number(document.getElementById('manualPePoc').value||0);
-    const _mp=((latestData||{}).manual_poc)||{};
-    if(!((ce>0||_mp.ce>0)&&(pe>0||_mp.pe>0))){
-      alert('MANUAL POC REQUIRED: enter OptionStar CALL + PUT POC, click Set POC, then START');
-      const el=document.getElementById(ce>0||_mp.ce>0?'manualPePoc':'manualCePoc'); if(el){ el.focus(); el.scrollIntoView({behavior:'smooth',block:'center'}); }
-      return;
-    }
-    if(ce>0&&pe>0) await saveManualPoc();
+    if(ce>0||pe>0) await saveManualPoc();  // POC optional alert-only: START not blocked
     beep(880, 0.2);
     const r=await fetch('/api/start',{method:'POST'});
     try{ const j=await r.json(); if(j&&j.ok===false&&j.error) alert(j.error); }catch(e){}
@@ -3618,7 +3610,7 @@ HTML += """
     const _sg=d.sig||{};
     const _trail=(_sg.trail_sl||p.trail_sl||0), _next=(_sg.trail_next_step_sl||p.trail_next_step_sl||0), _npeak=(_sg.trail_next_peak||p.trail_next_peak||0);
     const _swing=(_sg.swing_sl||0), _src=(_sg.sl_source||'-');
-    document.getElementById('trailInPnl').innerText = (_sg.target_px>0 ? ('Target '+_sg.target_pct+'%: Rs '+_sg.target_px.toFixed(2)+' | SL: Rs '+_trail.toFixed(2)+' ('+_src+') | Locked '+((_sg.locked_pts||0)>=0?'+':'')+(_sg.locked_pts||0)+'p | Gamma change exit') : (_trail>0 ? ('Swing SL: Rs '+_swing.toFixed(2)+' | Trail SL: Rs '+_trail.toFixed(2)+' | Locked '+((_sg.locked_pts||p.locked_pts||0)>=0?'+':'')+(_sg.locked_pts||p.locked_pts||0)+'p | Source: '+_src+' | Next 10% SL: Rs '+_next.toFixed(2)+' at Peak Rs '+_npeak.toFixed(2)) : 'Swing SL: - | Trail SL: - | Next 10% SL: -'));
+    document.getElementById('trailInPnl').innerText = (_sg.target_px>0 ? ('Target '+_sg.target_pct+'%: Rs '+_sg.target_px.toFixed(2)+' | SL: Rs '+_trail.toFixed(2)+' ('+_src+') | Locked '+((_sg.locked_pts||0)>=0?'+':'')+(_sg.locked_pts||0)+'p | Exit % only') : (_trail>0 ? ('Swing SL: Rs '+_swing.toFixed(2)+' | Trail SL: Rs '+_trail.toFixed(2)+' | Locked '+((_sg.locked_pts||p.locked_pts||0)>=0?'+':'')+(_sg.locked_pts||p.locked_pts||0)+'p | Source: '+_src+' | Next 10% SL: Rs '+_next.toFixed(2)+' at Peak Rs '+_npeak.toFixed(2)) : 'Swing SL: - | Trail SL: - | Next 10% SL: -'));
     const _co=(d.ce_open||((d.chart||[])[0]||{}).co||0), _po=(d.pe_open||((d.chart||[])[0]||{}).po||0);
     const _cc=_co>d.ce_ltp?'#10b981':'#ef4444', _pc=_po>d.pe_ltp?'#10b981':'#ef4444';
     const _ce=document.getElementById('ceKpi'), _pe=document.getElementById('peKpi');
@@ -3752,7 +3744,7 @@ HTML += """
     document.getElementById('strikeBody').innerHTML = (ph.strike_table||new Array()).map(r=>'<tr'+(r.selected?' style="font-weight:800"':'')+'><td>'+r.strike+(r.selected?' *':'')+'</td><td><span style="color:'+((r.ce_ltp_colour||r.ce_colour)==='green'?'#10b981':'#ef4444')+'"><b>'+(r.ce_ltp||0).toFixed(2)+' '+(r.ce_arrow_vs_open||r.ce_arrow||'')+'</b></span> / <span style="color:'+(r.ce_colour==='green'?'#10b981':'#ef4444')+'">'+(r.ce_sellers_sl||0).toFixed(2)+' '+(r.ce_arrow||'')+'</span></td><td>'+dotHtml(r.ce_dots)+'</td><td><span style="color:'+((r.pe_ltp_colour||r.pe_colour)==='green'?'#10b981':'#ef4444')+'"><b>'+(r.pe_ltp||0).toFixed(2)+' '+(r.pe_arrow_vs_open||r.pe_arrow||'')+'</b></span> / <span style="color:'+(r.pe_colour==='green'?'#10b981':'#ef4444')+'">'+(r.pe_sellers_sl||0).toFixed(2)+' '+(r.pe_arrow||'')+'</span></td><td>'+dotHtml(r.pe_dots)+'</td><td>'+(r.meter||0).toFixed(2)+'</td></tr>').join('');
     const sr=ph.simple_rule||{}; const srEl=document.getElementById('simpleRule');
     const _srCe=sr.ce||{},_srPe=sr.pe||{};
-    srEl.innerText='SIMPLE 4-CHART: '+(sr.label||'WAIT')+' | CE STR '+(_srCe.str??0)+' TS '+(_srCe.ts??0)+' x'+(_srCe.ts_streak??0)+' Gamma '+(_srCe.gamma??0)+' | PE STR '+(_srPe.str??0)+' TS '+(_srPe.ts??0)+' x'+(_srPe.ts_streak??0)+' Gamma '+(_srPe.gamma??0)+' | Target '+(sr.target_pct_next??10)+'%'+(sr.range_bound?' (range)':'')+' | SL '+((sr.config||{}).sl_pct??8)+'% | TS>0 priority, dot optional';
+    srEl.innerText='SIMPLE BUY (Price cross + TS>0, STR optional): '+(sr.label||'WAIT')+' | CE STR '+(_srCe.str??0)+' TS '+(_srCe.ts??0)+' x'+(_srCe.ts_streak??0)+' Gamma '+(_srCe.gamma??0)+' | PE STR '+(_srPe.str??0)+' TS '+(_srPe.ts??0)+' x'+(_srPe.ts_streak??0)+' Gamma '+(_srPe.gamma??0)+' | Target '+(sr.target_pct_next??10)+'%'+(sr.range_bound?' (range)':'')+' | SL '+((sr.config||{}).sl_pct??8)+'% | Exit % only, Gamma removed';
     const _mp=d.manual_poc||ph.manual_poc||{};
     { const _saved=_mpMap()[_mpKey(d)];
       if(_saved && (_saved.ce>0||_saved.pe>0) && ((_saved.ce>0&&!(_mp.ce>0))||(_saved.pe>0&&!(_mp.pe>0)))){
@@ -3762,7 +3754,7 @@ HTML += """
     if(Date.now()-_manualPocEditTs>10000)
     [['manualCePoc',_mp.ce],['manualPePoc',_mp.pe]].forEach(([id,v])=>{ const el=document.getElementById(id); if(el&&document.activeElement!==el) el.value=(v>0?v:''); });
     const _mpSt=document.getElementById('manualPocStatus');
-    if(_mpSt) _mpSt.innerText=(_mp.ce>0&&_mp.pe>0)?('MANUAL POC ON: CALL '+_mp.ce+' / PUT '+_mp.pe):('MANUAL POC REQUIRED: CALL '+(_mp.ce>0?_mp.ce:'missing')+' / PUT '+(_mp.pe>0?_mp.pe:'missing')+' - no candle-POC trades');
+    if(_mpSt) _mpSt.innerText=(_mp.ce>0||_mp.pe>0)?('POC ALERT ONLY: CALL '+(_mp.ce||'auto')+' / PUT '+(_mp.pe||'auto')+' - below POC discounted, entry allowed'):'POC optional (auto) - alert only, entry not blocked';
     const _sc=d.simple_config||sr.config||{}; [['simpleTgtPct',_sc.target_pct],['simpleTgtSmallPct',_sc.target_pct_small],['simpleSlPct',_sc.sl_pct],['simpleMaxHist',_sc.max_trades_history],['simpleMaxLive',_sc.max_trades_live],['simpleEntryUntil',_sc.entry_until]].forEach(([id,v])=>{ const el=document.getElementById(id); if(el&&v!=null&&document.activeElement!==el) el.value=v; });
     srEl.style.color=sr.strong_dir===1?'#10b981':(sr.strong_dir===-1?'#ef4444':'#94a3b8');
     const dw=document.getElementById('dataWarn'); const dwTxt=d.data_warning||((ph.data_quality||{}).warning||'');
