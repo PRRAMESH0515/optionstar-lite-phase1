@@ -66,6 +66,9 @@ state = {
     # Simple-rule % config (Ramesh 31 Dec): configurable in UI, defaults
     # target 10%, range-bound/2nd+ trade 5%, percent SL 8% (swing preferred).
     "simple_config": {"target_pct": 10.0, "target_pct_small": 5.0, "sl_pct": 8.0},
+    # Manual POC override (Ramesh 31 Dec): OptionStar POC typed in UI.
+    # 0 = auto (candle/tick) for that leg; >0 overrides entry + display.
+    "manual_poc": {"ce": 0.0, "pe": 0.0},
     "cpr_prev": {"high": 0.0, "low": 0.0, "close": 0.0},
     "chart": list(),
     "pnl": {
@@ -91,7 +94,7 @@ state = {
         "market_trend": {"label": "NEUTRAL", "confidence_pct": 50.0, "net_vote": 0.0,
                          "votes": list()},
         # Phase 2 simple view (additive): header legs, strike table, power.
-        "ce_last": 0.0, "pe_last": 0.0, "ce_poc": 0.0, "pe_poc": 0.0, "poc_method": {"ce":"candle","pe":"candle"}, "tick_profile": {},
+        "ce_last": 0.0, "pe_last": 0.0, "ce_poc": 0.0, "pe_poc": 0.0, "poc_method": {"ce":"candle","pe":"candle"}, "manual_poc": {"ce": 0.0, "pe": 0.0}, "poc_auto": {"ce": 0.0, "pe": 0.0}, "tick_profile": {},
         "ce_vwap": 0.0, "pe_vwap": 0.0,
         "legs": {"ce_last": 0.0, "pe_last": 0.0, "ce_poc": 0.0,
                  "pe_poc": 0.0, "ce_vwap": 0.0, "pe_vwap": 0.0},
@@ -1455,9 +1458,19 @@ def _simple_cfg(cfg=None):
     return {"target_pct": _pct("target_pct", 10.0, 0.5, 50.0),
             "target_pct_small": _pct("target_pct_small", 5.0, 0.5, 50.0),
             "sl_pct": _pct("sl_pct", 8.0, 0.5, 30.0)}
-def _simple_series(bars):
+def _manual_poc(src=None):
+    """Sanitised manual POC override {ce,pe}; 0/invalid = auto leg."""
+    src = src if isinstance(src, dict) else state.get("manual_poc", {})
+    def _px(key):
+        try: v = float(src.get(key, 0) or 0)
+        except Exception: v = 0.0
+        if v != v or v in (float("inf"), float("-inf")) or v <= 0: return 0.0
+        return round(min(v, 100000.0), 2)
+    return {"ce": _px("ce"), "pe": _px("pe")}
+def _simple_series(bars, manual_poc=None):
     bars=[b for b in (bars or []) if float(b.get("cc",0) or 0)>0 and float(b.get("pc",0) or 0)>0]
     if not bars: return []
+    _mpoc=_manual_poc(manual_poc)  # manual POC (OptionStar) overrides auto
     str_series=compute_str_zero(bars)["series"]
     # compute_str_zero series may be shorter if bars filtered differently; align tail
     str_vals=[x["value"] for x in str_series]
@@ -1521,10 +1534,11 @@ def _simple_series(bars):
         # above VWAP wasted all 3 trades before 10:27). Candle: green OR
         # close above prev close (red-candle flicker broke strong state).
         _prev_cc=float(prev["cc"]); _prev_pc=float(prev["pc"])
+        _ce_poc_eff=_mpoc["ce"] or ce_poc; _pe_poc_eff=_mpoc["pe"] or pe_poc
         ce_strong=bool(str_v>0 and ce_ts>0 and ce_ts>pe_ts and cc>pc and gamma_ema>0
-                       and cc>ce_vw and cc>ce_poc and cc<=ce_vw*1.12 and (cc>=co or cc>_prev_cc))
+                       and cc>ce_vw and cc>_ce_poc_eff and cc<=ce_vw*1.12 and (cc>=co or cc>_prev_cc))
         pe_strong=bool(str_v<0 and pe_ts>0 and pe_ts>ce_ts and pc>cc and gamma_ema<0
-                       and pc>pe_vw and pc>pe_poc and pc<=pe_vw*1.12 and (pc>=po or pc>_prev_pc))
+                       and pc>pe_vw and pc>_pe_poc_eff and pc<=pe_vw*1.12 and (pc>=po or pc>_prev_pc))
         # both cannot be strong (price/gamma opposite); keep stronger TS if data glitch
         if ce_strong and pe_strong:
             if ce_ts>=pe_ts: pe_strong=False
@@ -1534,8 +1548,10 @@ def _simple_series(bars):
             "gamma_ce":round(gamma_ema,3),"gamma_pe":round(-gamma_ema,3),
             "ce_ts_streak":ce_streak,"pe_ts_streak":pe_streak,
             "ce_cross_age":ce_cross_age,"pe_cross_age":pe_cross_age,
-            "ce_poc":round(ce_poc,2),"pe_poc":round(pe_poc,2),
-            "ce_above_vwap_poc":bool(cc>ce_vw and cc>ce_poc),"pe_above_vwap_poc":bool(pc>pe_vw and pc>pe_poc),
+            "ce_poc":round(_ce_poc_eff,2),"pe_poc":round(_pe_poc_eff,2),
+            "ce_poc_auto":round(ce_poc,2),"pe_poc_auto":round(pe_poc,2),
+            "ce_poc_manual":bool(_mpoc["ce"]),"pe_poc_manual":bool(_mpoc["pe"]),
+            "ce_above_vwap_poc":bool(cc>ce_vw and cc>_ce_poc_eff),"pe_above_vwap_poc":bool(pc>pe_vw and pc>_pe_poc_eff),
             "ce_extended":bool(ce_vw and cc>ce_vw*1.12),"pe_extended":bool(pe_vw and pc>pe_vw*1.12),
             "ce_vwap":round(ce_vw,2),"pe_vwap":round(pe_vw,2),
             "range_bound":range_bound,"recent_crosses":recent_crosses,
@@ -1543,19 +1559,19 @@ def _simple_series(bars):
             "strong_dir":1 if ce_strong else (-1 if pe_strong else 0)})
     return out
 
-def compute_simple_rule(bars, trades_today=0, cfg=None):
-    cfg=_simple_cfg(cfg)
-    series=_simple_series(bars)
+def compute_simple_rule(bars, trades_today=0, cfg=None, manual_poc=None):
+    cfg=_simple_cfg(cfg); _mpoc=_manual_poc(manual_poc)
+    series=_simple_series(bars, manual_poc=_mpoc)
     if not series:
-        return {"label":"WAIT","strong_dir":0,"range_bound":False,"target_pct_next":cfg["target_pct"],"config":cfg,"ts_priority":True,"dot_optional":True,"ce":{},"pe":{},"series":[]}
+        return {"label":"WAIT","strong_dir":0,"range_bound":False,"target_pct_next":cfg["target_pct"],"config":cfg,"manual_poc":_mpoc,"ts_priority":True,"dot_optional":True,"ce":{},"pe":{},"series":[]}
     last=series[-1]; b=bars[-1]
     target_pct=cfg["target_pct_small"] if (last["range_bound"] or int(trades_today or 0)>=1) else cfg["target_pct"]
     label="STRONG CE BUY" if last["strong_dir"]==1 else ("STRONG PE BUY" if last["strong_dir"]==-1 else "WAIT")
     return {"label":label,"strong_dir":last["strong_dir"],"range_bound":last["range_bound"],
-        "target_pct_next":target_pct,"recent_crosses":last["recent_crosses"],"config":cfg,
+        "target_pct_next":target_pct,"recent_crosses":last["recent_crosses"],"config":cfg,"manual_poc":_mpoc,
         "ts_priority":True,"dot_optional":True,
-        "ce":{"price":round(float(b["cc"]),2),"str":last["ce_str"],"ts":last["ce_ts"],"ts_streak":last["ce_ts_streak"],"dot_continue":last["ce_ts_streak"]>=3,"gamma":last["gamma_ce"],"poc":last["ce_poc"],"vwap":last["ce_vwap"],"price_cross":bool(float(b["cc"])>float(b["pc"])),"above_vwap_poc":last.get("ce_above_vwap_poc",False),"extended":last.get("ce_extended",False),"strong":last["ce_strong"]},
-        "pe":{"price":round(float(b["pc"]),2),"str":last["pe_str"],"ts":last["pe_ts"],"ts_streak":last["pe_ts_streak"],"dot_continue":last["pe_ts_streak"]>=3,"gamma":last["gamma_pe"],"poc":last["pe_poc"],"vwap":last["pe_vwap"],"price_cross":bool(float(b["pc"])>float(b["cc"])),"above_vwap_poc":last.get("pe_above_vwap_poc",False),"extended":last.get("pe_extended",False),"strong":last["pe_strong"]},
+        "ce":{"price":round(float(b["cc"]),2),"str":last["ce_str"],"ts":last["ce_ts"],"ts_streak":last["ce_ts_streak"],"dot_continue":last["ce_ts_streak"]>=3,"gamma":last["gamma_ce"],"poc":last["ce_poc"],"poc_auto":last.get("ce_poc_auto",0),"poc_manual":last.get("ce_poc_manual",False),"vwap":last["ce_vwap"],"price_cross":bool(float(b["cc"])>float(b["pc"])),"above_vwap_poc":last.get("ce_above_vwap_poc",False),"extended":last.get("ce_extended",False),"strong":last["ce_strong"]},
+        "pe":{"price":round(float(b["pc"]),2),"str":last["pe_str"],"ts":last["pe_ts"],"ts_streak":last["pe_ts_streak"],"dot_continue":last["pe_ts_streak"]>=3,"gamma":last["gamma_pe"],"poc":last["pe_poc"],"poc_auto":last.get("pe_poc_auto",0),"poc_manual":last.get("pe_poc_manual",False),"vwap":last["pe_vwap"],"price_cross":bool(float(b["pc"])>float(b["cc"])),"above_vwap_poc":last.get("pe_above_vwap_poc",False),"extended":last.get("pe_extended",False),"strong":last["pe_strong"]},
         "series":series[-60:],
         "rule":f"TS>0 priority (dot continue optional) + STR>0 + price cross + price>VWAP/POC (not >12% extended) + Gamma>0 = STRONG BUY; Gamma change exit; Target {cfg['target_pct']:g}% (range/2nd {cfg['target_pct_small']:g}%); SL swing/{cfg['sl_pct']:g}%"}
 
@@ -1575,7 +1591,7 @@ def _simple_sl(entry_px, lows, sl_pct=8.0):
 
 def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
                    zone_res=0.0, zone_sup=0.0, context_key="", tick_profile=None,
-                   smi_enabled=True, cpr=None, simple_cfg=None):
+                   smi_enabled=True, cpr=None, simple_cfg=None, manual_poc=None):
     """Bundle indicators: MSV Market Trend, STR-zero MultiTrend, Power
     delta, POC history, DEX/DOM. Trend labels are 3-minute confirmed;
     raw labels + pending counts are exposed for transparency."""
@@ -1595,6 +1611,9 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
             _tick_ready_map[_leg] = _tick_ready(tick_profile.get(_leg), _candle_tot[_leg])
         if _tick_ready_map.get("ce"): ce_poc = tick_profile["ce"]["poc"]; poc_method["ce"]="tick"
         if _tick_ready_map.get("pe"): pe_poc = tick_profile["pe"]["poc"]; poc_method["pe"]="tick"
+    _mpoc=_manual_poc(manual_poc); _poc_auto={"ce":round(ce_poc,2),"pe":round(pe_poc,2)}
+    if _mpoc["ce"]: ce_poc=_mpoc["ce"]; poc_method["ce"]="manual"
+    if _mpoc["pe"]: pe_poc=_mpoc["pe"]; poc_method["pe"]="manual"
     _poc_map={"ce":ce_poc,"pe":pe_poc}
     dots = compute_multitrend(bars, strike_map, selected_strike, step, spot, poc_map=_poc_map)
     str_zero = compute_str_zero(bars)
@@ -1620,6 +1639,8 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
             "ce_arrow_vs_open": "▼" if _ce_open>_ce_last else "▲",
             "pe_arrow_vs_open": "▼" if _pe_open>_pe_last else "▲",
             "ce_poc": round(ce_poc, 2), "pe_poc": round(pe_poc, 2),
+            "ce_poc_auto": _poc_auto["ce"], "pe_poc_auto": _poc_auto["pe"],
+            "ce_poc_manual": bool(_mpoc["ce"]), "pe_poc_manual": bool(_mpoc["pe"]),
             "ce_poc_method": poc_method["ce"], "pe_poc_method": poc_method["pe"],
             "ce_vwap": round(ce_vwap, 2), "pe_vwap": round(pe_vwap, 2)}
     power = compute_power(bars)
@@ -1656,6 +1677,8 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
                                "pct": round(v/_tot*100.0,1)} for px,v in sorted(_top, reverse=True)]
                 _dex[_leg+"_poc"] = legs[_leg+"_poc"]
                 _dex[_leg+"_total_vol"] = int(round(tick_profile[_leg].get("raw_total",0)))
+    if _mpoc["ce"]: _dex["ce_poc"]=legs["ce_poc"]
+    if _mpoc["pe"]: _dex["pe_poc"]=legs["pe_poc"]
     _cvd = compute_cvd(bars, tick=tick_profile, tick_ready=_tick_ready_map)
     _cvd_alert = compute_cvd_alert(bars)
     if tick_profile and _cvd.get("method","").startswith("tick"):
@@ -1668,7 +1691,7 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
                           "prev_value": _a["prev_value"],
                           "ce": tick_profile["ce"].get("alert"),
                           "pe": tick_profile["pe"].get("alert")}
-    _simple=compute_simple_rule(bars, cfg=simple_cfg)
+    _simple=compute_simple_rule(bars, cfg=simple_cfg, manual_poc=_mpoc)
     _parity=round((_ce_last-_pe_last)-(float(spot or 0)-float(selected_strike or 0)),2) if spot and selected_strike else 0.0
     _dq_warn=""
     if spot and selected_strike and abs(_parity)>max(20.0,0.08*max(_ce_last+_pe_last,1)):
@@ -1684,7 +1707,7 @@ def compute_phase1(bars, strike_map=None, selected_strike=0, step=50, spot=0.0,
             "retest_alert":compute_retest_alert(legs, minute),
             "smi":(dict(compute_smi(bars, legs, power), enabled=True) if smi_enabled else {"enabled":False,"value":0.0,"bias":0.0,"bias_ema":0.0,"bias_pct":0,"call_share":50.0,"put_share":50.0,"volume_multiple":1.0,"diamond":False,"diamond_dir":0,"recent_diamond_dir":0,"diamond_age":None,"diamond_time":"","diamond_multiple":0.0,"strong_dir":0,"label":"WAIT","hold_dir":0,"bar_dir":0,"persistent_dir":0,"streak_dir":0,"streak":0,"series":[]}),
             "cpr":cpr or compute_cpr(spot=spot),
-            "poc_method":poc_method,
+            "poc_method":poc_method,"manual_poc":_mpoc,"poc_auto":_poc_auto,
             "tick_profile":{l:{"poc":tick_profile[l]["poc"],"ticks":tick_profile[l]["ticks"],"raw_total":int(tick_profile[l]["raw_total"]),"ready":bool(_tick_ready_map.get(l))} for l in ("ce","pe")} if tick_profile else {},
             "dex":_dex,"dom":compute_dom(bars)}
 
@@ -1759,7 +1782,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
     """
     if not bars:
         return state["sig"], state["pnl"]
-    series=_simple_series(bars)
+    series=_simple_series(bars, manual_poc=state.get("manual_poc"))
     # align series to bars (series filters zero legs; normally same length)
     if len(series)<len(bars):
         series=[{"strong_dir":0,"ce_ts":0,"pe_ts":0,"gamma_ce":0,"gamma_pe":0,"range_bound":True,"ce_vwap":0,"pe_vwap":0}]*(len(bars)-len(series))+series
@@ -1903,7 +1926,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty):
         "locked_pts":locked_pts,"locked_rs":round(locked_pts*lot_qty,0),
         "trail_next_step_sl":0.0,"trail_next_peak":0.0,
         "trail_rule":f"Simple rule: TS>0 priority, dot optional; target {_cfg['target_pct']:g}% (range/2nd {_cfg['target_pct_small']:g}%), swing/{_cfg['sl_pct']:g}% SL, Gamma change exit, 15:15 EOD",
-        "simple_config":_cfg,
+        "simple_config":_cfg,"manual_poc":_manual_poc(),
         "peak_profit_pts":round(peak_px-entry_px,2) if active_dir else 0.0,
         "ce_mid":0.0,"pe_mid":0.0,"orb_tgts":[round(target_px,2)] if active_dir else [],
         "ce_vwap":last_pt.get("ce_vwap",0.0),"pe_vwap":last_pt.get("pe_vwap",0.0),
@@ -2145,7 +2168,8 @@ def refresh_bars_and_signals():
                             float(state.get("zone_sup", 0) or 0),
                             context_key=f"{idx}:{sel}:{state.get('selected_exp','')}:{d_str}", tick_profile=_tick_snap,
                             smi_enabled=bool(state.get("ui_config",{}).get("show_smi", False)), cpr=_cpr,
-                            simple_cfg=state.get("simple_config"))
+                            simple_cfg=state.get("simple_config"),
+                            manual_poc=state.get("manual_poc"))
     chart = [{
         "t": b["t"],
         "co": round(b["co"], 2), "ch": round(b["ch"], 2), "cl": round(b["cl"], 2), "ce": round(b["cc"], 2),
@@ -2225,6 +2249,7 @@ def refresh_bars_and_signals():
     if auto_st_on and not is_stopped and not pos and str(live_atm) in s_map and abs(sp_live - _base) >= _shift_thresh and live_atm != int(sel):
         with lock:
             state["selected_strike"] = live_atm
+            state["manual_poc"] = {"ce": 0.0, "pe": 0.0}  # old-strike POC invalid
             state["base_strike"] = live_atm; state["base_spot"] = sp_live
             state["strike_trade_count"] = 0
             state["next_prod"] = "INTRA"
@@ -2247,6 +2272,7 @@ def refresh_bars_and_signals():
                         itm_st = (live_atm - cfg["step"]) if closed_side == "CALL" else (live_atm + cfg["step"])
                         if abs(sp_live - int(state.get("base_strike") or int(sel))) >= (500 if idx=="SENSEX" else 150) and str(itm_st) in s_map and itm_st != int(sel):
                             state["selected_strike"] = itm_st
+                            state["manual_poc"] = {"ce": 0.0, "pe": 0.0}
                             state["strike_trade_count"] = 0
                             state["next_prod"] = "INTRA"
                             log_order(f"🛡️ 2/2 DONE ON {sel} -> AUTO SHIFT TO ITM {itm_st} (INTRA)")
@@ -2321,6 +2347,19 @@ def api_cfg():
             if dhan_client["api"]:
                 threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
             return jsonify({"ok": True, "simple_config": state["simple_config"]})
+        if any(k in d for k in ("manual_ce_poc","manual_pe_poc","manual_poc_clear")):
+            _mp=_manual_poc(state.get("manual_poc"))
+            if d.get("manual_poc_clear"):
+                _mp={"ce":0.0,"pe":0.0}
+            else:
+                if "manual_ce_poc" in d: _mp["ce"]=d["manual_ce_poc"]
+                if "manual_pe_poc" in d: _mp["pe"]=d["manual_pe_poc"]
+                _mp=_manual_poc(_mp)
+            state["manual_poc"]=_mp
+            log_order(f"MANUAL POC -> CALL {_mp['ce']:g} · PUT {_mp['pe']:g} (0=auto)")
+            if dhan_client["api"]:
+                threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
+            return jsonify({"ok": True, "manual_poc": _mp})
         if "show_dex" in d or "show_dom" in d or "show_smi" in d or "show_cpr" in d:
             cfg_ui=state.setdefault("ui_config",{"show_dex":False,"show_dom":False,"show_smi":False,"show_cpr":False})
             for _k in ("show_dex","show_dom","show_smi","show_cpr"):
@@ -2373,6 +2412,7 @@ def api_cfg():
         with lock:
             _now_hm=datetime.now(IST).strftime("%H:%M")
             state["start_hm"]=_now_hm if _now_hm>"09:20" else "09:15"
+            state["manual_poc"]={"ce":0.0,"pe":0.0}  # POC is strike-specific
         threading.Thread(target=load_chain_and_bars, args=(d.get("index", state["index"]), d.get("exp", ""), int(d.get("strike", 0)), True), daemon=True).start()
     elif dhan_client["api"]:
         threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
@@ -2575,6 +2615,7 @@ HTML += '<div style="font-size:10px;font-weight:800;color:#f59e0b;padding-left:1
 HTML += '<canvas id="smiCv" height="110"></canvas></div></div>'
 HTML += '<div id="simpleRule" style="font-size:13px;font-weight:900;text-align:center;margin-top:6px;padding:7px;border-radius:6px;background:var(--bar)">SIMPLE RULE: WAIT</div>'
 HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>TS&gt;0 priority · dot continue optional</span><span>Target %</span><input id="simpleTgtPct" type="number" value="10" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>Range/2nd %</span><input id="simpleTgtSmallPct" type="number" value="5" min="0.5" max="50" step="0.5" style="width:52px" onchange="saveSimpleCfg()"><span>SL %</span><input id="simpleSlPct" type="number" value="8" min="0.5" max="30" step="0.5" style="width:52px" onchange="saveSimpleCfg()"></div>'
+HTML += '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center;margin-top:6px;font-size:11px;font-weight:800"><span>Manual POC (OptionStar):</span><span>CALL</span><input id="manualCePoc" type="number" min="0" step="0.05" placeholder="auto" style="width:76px" onchange="saveManualPoc()"><span>PUT</span><input id="manualPePoc" type="number" min="0" step="0.05" placeholder="auto" style="width:76px" onchange="saveManualPoc()"><button onclick="saveManualPoc()" style="background:#334155">Set POC</button><button onclick="clearManualPoc()" style="background:#7f1d1d">Clear POC</button><span id="manualPocStatus" style="color:var(--sub)">AUTO POC</span></div>'
 HTML += '<div id="dataWarn" style="display:none;background:#7c2d12;color:#ffedd5;padding:6px 12px;font-size:11px;font-weight:800;margin-top:4px"></div>'
 HTML += '<div id="dirBig" style="font-size:26px;font-weight:900;text-align:center;margin-top:6px">WAIT</div>'
 HTML += '<div id="smiStrong" style="display:none">SMI: WAIT</div>'
@@ -2716,6 +2757,29 @@ async function saveSimpleCfg(){
     fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({simple_target_pct:v.t??10,simple_target_pct_small:v.s??5,simple_sl_pct:v.sl??8})}); }
 }catch(e){} })();
 
+let _pendingManualPoc=null;
+function _istDate(){ try{ return new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Kolkata'}); }catch(e){ return ''; } }
+async function _postManualPoc(ce,pe,clear){
+  try{ await fetch('/api/cfg',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(clear?{manual_poc_clear:true}:{manual_ce_poc:ce,manual_pe_poc:pe})}); }catch(e){}
+}
+async function saveManualPoc(){
+  const ce=Number(document.getElementById('manualCePoc').value||0), pe=Number(document.getElementById('manualPePoc').value||0);
+  _pendingManualPoc=null;
+  try{ if(ce>0||pe>0) localStorage.setItem('ot_manual_poc',JSON.stringify({ce:ce,pe:pe,date:_istDate(),index:(latestData||{}).index||'',strike:(latestData||{}).selected_strike||0,exp:(latestData||{}).selected_exp||''}));
+       else localStorage.removeItem('ot_manual_poc'); }catch(e){}
+  await _postManualPoc(ce,pe,false);
+}
+async function clearManualPoc(){
+  _pendingManualPoc=null;
+  document.getElementById('manualCePoc').value=''; document.getElementById('manualPePoc').value='';
+  try{ localStorage.removeItem('ot_manual_poc'); }catch(e){}
+  await _postManualPoc(0,0,true);
+}
+(function(){ try{ const v=JSON.parse(localStorage.getItem('ot_manual_poc')||'null');
+  if(v && v.date===_istDate() && (v.ce>0||v.pe>0)){ _pendingManualPoc=v;
+    document.getElementById('manualCePoc').value=v.ce>0?v.ce:''; document.getElementById('manualPePoc').value=v.pe>0?v.pe:''; }
+  else if(v) localStorage.removeItem('ot_manual_poc');
+}catch(e){} })();
 function toggleTsChart(){
   showTs = !showTs;
   document.getElementById('tsPaneWrap').style.display = showTs ? 'block' : 'none';
@@ -3355,6 +3419,13 @@ HTML += """
     const sr=ph.simple_rule||{}; const srEl=document.getElementById('simpleRule');
     const _srCe=sr.ce||{},_srPe=sr.pe||{};
     srEl.innerText='SIMPLE 4-CHART: '+(sr.label||'WAIT')+' | CE STR '+(_srCe.str??0)+' TS '+(_srCe.ts??0)+' x'+(_srCe.ts_streak??0)+' Gamma '+(_srCe.gamma??0)+' | PE STR '+(_srPe.str??0)+' TS '+(_srPe.ts??0)+' x'+(_srPe.ts_streak??0)+' Gamma '+(_srPe.gamma??0)+' | Target '+(sr.target_pct_next??10)+'%'+(sr.range_bound?' (range)':'')+' | SL '+((sr.config||{}).sl_pct??8)+'% | TS>0 priority, dot optional';
+    const _mp=d.manual_poc||ph.manual_poc||{};
+    if(_pendingManualPoc){ const _pv=_pendingManualPoc; _pendingManualPoc=null;
+      if((!_pv.strike||_pv.strike===d.selected_strike)&&(!_pv.index||_pv.index===d.index)&&(!_pv.exp||_pv.exp===d.selected_exp)) _postManualPoc(_pv.ce||0,_pv.pe||0,false);
+      else { try{ localStorage.removeItem('ot_manual_poc'); }catch(e){} } }
+    [['manualCePoc',_mp.ce],['manualPePoc',_mp.pe]].forEach(([id,v])=>{ const el=document.getElementById(id); if(el&&document.activeElement!==el) el.value=(v>0?v:''); });
+    const _mpSt=document.getElementById('manualPocStatus');
+    if(_mpSt) _mpSt.innerText=(_mp.ce>0||_mp.pe>0)?('MANUAL POC ON: CALL '+(_mp.ce>0?_mp.ce:'auto')+' / PUT '+(_mp.pe>0?_mp.pe:'auto')):'AUTO POC (blank = auto)';
     const _sc=d.simple_config||sr.config||{}; [['simpleTgtPct',_sc.target_pct],['simpleTgtSmallPct',_sc.target_pct_small],['simpleSlPct',_sc.sl_pct]].forEach(([id,v])=>{ const el=document.getElementById(id); if(el&&v!=null&&document.activeElement!==el) el.value=v; });
     srEl.style.color=sr.strong_dir===1?'#10b981':(sr.strong_dir===-1?'#ef4444':'#94a3b8');
     const dw=document.getElementById('dataWarn'); const dwTxt=d.data_warning||((ph.data_quality||{}).warning||'');
