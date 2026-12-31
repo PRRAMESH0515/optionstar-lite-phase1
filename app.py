@@ -3,6 +3,7 @@ import re
 import time
 import math
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from flask import Flask, request, jsonify, render_template_string
 from functools import wraps
@@ -11,6 +12,14 @@ from dhanhq import dhanhq
 app = Flask(__name__)
 IST = timezone(timedelta(hours=5, minutes=30))
 lock = threading.Lock()
+# START/load speed (31 Dec): single-flight refresh coalescing so
+# worker(5s)+cfg+START threads never pile up parallel Dhan bursts
+# (rate-limit queue was making START/data take ~1 min).
+_refresh_guard = threading.Lock()
+_refresh_state = {"running": False, "pending": False}
+_expiry_cache = {}   # (index,date) -> [expiries]; skip expiry_list repeat
+_bars_cache = {"key": "", "bars": []}  # incremental intraday merge
+_load_timing = {}
 
 CLIENT_ID = "1106455254"
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "").strip()  # optional; set on Render to protect POST endpoints
@@ -1631,6 +1640,7 @@ def _simple_series(bars, manual_poc=None):
     out=[]; sum_ce_pv=sum_ce_v=sum_pe_pv=sum_pe_v=0.0; ce_sm=pe_sm=0.0
     ce_bins={}; pe_bins={}; ce_poc=pe_poc=0.0; gamma_ema=None
     ce_streak=pe_streak=0; ce_cross_age=999; pe_cross_age=999; crosses=[]; ce_str_ema=pe_str_ema=0.0
+    _first_valid=True; ce_open_cross=pe_open_cross=False  # dominant-from-open episode (31 Dec 14:58)
     ce_ts_prev=pe_ts_prev=None
     ce_ts_dot=pe_ts_dot=False
     ce_ts_age=pe_ts_age=999  # bars since TS zero-cross up (dot); 999 = no dot / TS<=0 / seeded
@@ -1652,7 +1662,7 @@ def _simple_series(bars, manual_poc=None):
                 "ce_bounce":False,"pe_bounce":False,"ce_poc_touch":False,"pe_poc_touch":False,
                 "ce_poc_cross":False,"pe_poc_cross":False,"ce_discounted":False,"pe_discounted":False,
                 "ce_touch_age":999,"pe_touch_age":999,"ce_strong":False,"pe_strong":False,
-                "ce_aligned":False,"pe_aligned":False,"aligned_dir":0,
+                "ce_aligned":False,"pe_aligned":False,"aligned_dir":0,"aligned_kind":"",
                 "ce_str_ok":False,"pe_str_ok":False,"poc_guard_ok":_pguard["ok"],"poc_missing":_pguard["missing"],
                 "strong_dir":0})
             continue
@@ -1761,13 +1771,29 @@ def _simple_series(bars, manual_poc=None):
         _prev_cc=float(prev.get("cc",0) or 0); _prev_pc=float(prev.get("pc",0) or 0)
         _prev_valid=bool(i and _prev_cc>0 and _prev_pc>0)
         # Price-cross age: 999 unless leg is currently above other and
-        # the cross up happened recently. Held-above from open = 999.
-        if _prev_valid and _prev_cc<=_prev_pc and cc>pc: ce_cross_age=0; crosses.append(i)
-        elif cc>pc: ce_cross_age=min(999,ce_cross_age+1)
-        else: ce_cross_age=999
-        if _prev_valid and _prev_pc<=_prev_cc and pc>cc: pe_cross_age=0; crosses.append(i)
-        elif pc>cc: pe_cross_age=min(999,pe_cross_age+1)
-        else: pe_cross_age=999
+        # the cross up happened recently (or dominant-from-open seed).
+        # Dominant-from-open (31 Dec 14:58, Ramesh: PE entry blocked
+        # all morning): PE was already >> CE at 09:15, so no fresh
+        # price cross ever occurred and cross_age stayed 999 - the
+        # aligned rule could NEVER enter PE, while an opening-noise
+        # CE cross could. Symmetric fix: a leg dominant by >=10% on
+        # the first valid bar (<=09:20 only, so a midday restart /
+        # truncated series cannot fake it) counts as crossed at the
+        # open; entry still needs next-bar confirmation (evaluate
+        # i>=1, still above, TS>0). Flag clears when dominance lost.
+        _bt=str(b.get("t",""))
+        if _first_valid and _bt<="09:20":
+            if cc>=pc*1.10: ce_cross_age=0; ce_open_cross=True; crosses.append(i)
+            if pc>=cc*1.10: pe_cross_age=0; pe_open_cross=True; crosses.append(i)
+        _seeded=_first_valid and (ce_open_cross or pe_open_cross); _first_valid=False
+        if _prev_valid and _prev_cc<=_prev_pc and cc>pc: ce_cross_age=0; ce_open_cross=False; crosses.append(i)
+        elif cc>pc:
+            if not _seeded: ce_cross_age=min(999,ce_cross_age+1)
+        else: ce_cross_age=999; ce_open_cross=False
+        if _prev_valid and _prev_pc<=_prev_cc and pc>cc: pe_cross_age=0; pe_open_cross=False; crosses.append(i)
+        elif pc>cc:
+            if not _seeded: pe_cross_age=min(999,pe_cross_age+1)
+        else: pe_cross_age=999; pe_open_cross=False
         # Two acceptance paths, both TS>0 priority:
         # A) Normal: >=99% VWAP, >POC, cap 8% VWAP / 10% POC (no late
         #    chase, 31 Dec 12:06 PE294 vs VWAP270/POC262 blocked).
@@ -1800,17 +1826,44 @@ def _simple_series(bars, manual_poc=None):
         # Held-above with a fresh TS dip/recross (retest) or seeded
         # TS at open can never align. No cooldown, no episode lock:
         # a new fresh cross can enter immediately after an exit.
-        ce_aligned=bool(ce_strong and ce_cross_age<=3
-                        and (ce_cross_age<=2 or ce_ts_age<=2)
-                        and cc>=pc*1.01
-                        and (_ce_ts_prev_val is not None and (ce_ts>_ce_ts_prev_val or ce_ts>=95.0)))
-        pe_aligned=bool(pe_strong and pe_cross_age<=3
-                        and (pe_cross_age<=2 or pe_ts_age<=2)
-                        and pc>=cc*1.01
-                        and (_pe_ts_prev_val is not None and (pe_ts>_pe_ts_prev_val or pe_ts>=95.0)))
+        # Symmetric aligned paths (31 Dec 14:58) - whichever of the
+        # 2 buy conditions completes LAST, marker on that event:
+        # A) fresh price cross (<=3 bars) + TS>0 rising, margin>=1%.
+        #    Opening-noise guard: a cross before 09:20 must HOLD to
+        #    the next bar (cross_age>=1) - false CE 09:18 crossed on
+        #    an opening print and reversed immediately; dominant PE
+        #    had no cross at all. Opening-dominance seed is exempt
+        #    (it is confirmed on the next bar by evaluate i>=1) and
+        #    its window extends to 15 bars if a TS dot completes it.
+        # B) held-above TS dot: leg already above other last bar too,
+        #    TS crosses up TODAY (dot bar, age 0), margin>=10% (clear
+        #    dominance, not chop) - PE morning continuation / CE
+        #    afternoon continuation, entry exactly on the TS dot.
+        # No cooldown, no lock; one trade per aligned event.
+        _open_noise=bool(_bt<"09:20")
+        def _aligned(strong,cross_age,ts_age,px,other,ts,ts_prev,open_cross,prev_above):
+            if not strong: return ""
+            # opening dominance: TS seeded strong (>=50) counts even if
+            # easing off the open spike (PE TS 96->93 in test was blocked)
+            _rising=bool(ts_prev is not None and (ts>ts_prev or ts>=95.0 or (open_cross and ts>=50.0)))
+            if (cross_age<=3 and (cross_age<=2 or ts_age<=2)
+                    and px>=other*1.01 and _rising
+                    and not (_open_noise and cross_age==0 and not open_cross)):
+                return "open" if open_cross else "cross"
+            if open_cross and cross_age<=15 and ts_age<=2 and px>=other*1.01 and _rising:
+                return "open"
+            if ts_age==0 and prev_above and px>=other*1.10:
+                return "tsdot"
+            return ""
+        ce_kind=_aligned(ce_strong,ce_cross_age,ce_ts_age,cc,pc,ce_ts,_ce_ts_prev_val,
+                         ce_open_cross,bool(_prev_valid and _prev_cc>_prev_pc))
+        pe_kind=_aligned(pe_strong,pe_cross_age,pe_ts_age,pc,cc,pe_ts,_pe_ts_prev_val,
+                         pe_open_cross,bool(_prev_valid and _prev_pc>_prev_cc))
+        ce_aligned,pe_aligned=bool(ce_kind),bool(pe_kind)
         if ce_aligned and pe_aligned:
-            if ce_ts>=pe_ts: pe_aligned=False
-            else: ce_aligned=False
+            if ce_ts>=pe_ts: pe_aligned=False; pe_kind=""
+            else: ce_aligned=False; ce_kind=""
+        aligned_kind=ce_kind if ce_aligned else (pe_kind if pe_aligned else "")
         out.append({"t":str(b.get("t","")),"ce_ts":round(ce_ts,2),"pe_ts":round(pe_ts,2),
             "ce_str":ce_str_v,"pe_str":pe_str_v,"str_zero":round(str_v,3),
             "gamma_ce":round(gamma_ema,3),"gamma_pe":round(-gamma_ema,3),
@@ -1818,7 +1871,7 @@ def _simple_series(bars, manual_poc=None):
             "ce_cross_age":ce_cross_age,"pe_cross_age":pe_cross_age,
             "ce_ts_cross_age":ce_ts_age,"pe_ts_cross_age":pe_ts_age,
             "ce_aligned":ce_aligned,"pe_aligned":pe_aligned,
-            "aligned_dir":1 if ce_aligned else (-1 if pe_aligned else 0),
+            "aligned_dir":1 if ce_aligned else (-1 if pe_aligned else 0),"aligned_kind":aligned_kind,
             "ce_poc":round(_ce_poc_eff,2),"pe_poc":round(_pe_poc_eff,2),
             "ce_poc_auto":round(ce_poc,2),"pe_poc_auto":round(pe_poc,2),
             "ce_poc_manual":bool(_mpoc["ce"]),"pe_poc_manual":bool(_mpoc["pe"]),
@@ -1860,7 +1913,7 @@ def compute_simple_rule(bars, trades_today=0, cfg=None, manual_poc=None):
         "ce":{"price":round(float(b.get("cc",0) or 0),2),"str":last["ce_str"],"ts":last["ce_ts"],"ts_streak":last["ce_ts_streak"],"dot_continue":last["ce_ts_streak"]>=3,"gamma":last["gamma_ce"],"poc":last["ce_poc"],"poc_auto":last.get("ce_poc_auto",0),"poc_manual":last.get("ce_poc_manual",False),"vwap":last["ce_vwap"],"price_cross":bool(float(b.get("cc",0) or 0)>float(b.get("pc",0) or 0)),"above_vwap_poc":last.get("ce_above_vwap_poc",False),"extended":last.get("ce_extended",False),"strong":last["ce_strong"],"aligned":last.get("ce_aligned",False),"cross_age":last.get("ce_cross_age",999),"ts_cross_age":last.get("ce_ts_cross_age",999)},
         "pe":{"price":round(float(b.get("pc",0) or 0),2),"str":last["pe_str"],"ts":last["pe_ts"],"ts_streak":last["pe_ts_streak"],"dot_continue":last["pe_ts_streak"]>=3,"gamma":last["gamma_pe"],"poc":last["pe_poc"],"poc_auto":last.get("pe_poc_auto",0),"poc_manual":last.get("pe_poc_manual",False),"vwap":last["pe_vwap"],"price_cross":bool(float(b.get("pc",0) or 0)>float(b.get("cc",0) or 0)),"above_vwap_poc":last.get("pe_above_vwap_poc",False),"extended":last.get("pe_extended",False),"strong":last["pe_strong"],"aligned":last.get("pe_aligned",False),"cross_age":last.get("pe_cross_age",999),"ts_cross_age":last.get("pe_ts_cross_age",999)},
         "series":series[-60:],
-        "trail_mode":cfg["trail_mode"],"trail_step_pct":cfg["trail_step_pct"],"rule":f"Aligned price cross (<=3 bars) + TS>0 rising, >=1% margin = STRONG BUY (STR optional, Gamma removed, POC alert only); {'Trend trail: target '+format(cfg['target_pct'],'g')+'%'+(' (0 = trail ON from entry)' if cfg['target_pct']==0 else '')+' activates '+format(cfg['trail_step_pct'],'g')+'% step SL on every trade, exit TS cross down / price cross back / trail SL' if cfg['trail_mode']=='trend' else 'Fixed target '+format(cfg['target_pct'],'g')+'% (range/2nd '+format(cfg['target_pct_small'],'g')+'%; 0 = no target exit)'}, SL {cfg['sl_pct']:g}%"}
+        "trail_mode":cfg["trail_mode"],"trail_step_pct":cfg["trail_step_pct"],"rule":f"Aligned fresh price cross / opening dominance / held-above TS dot + TS>0 = STRONG BUY (STR optional, Gamma removed, POC alert only); {'Trend trail: target '+format(cfg['target_pct'],'g')+'%'+(' (0 = trail ON from entry)' if cfg['target_pct']==0 else '')+' activates '+format(cfg['trail_step_pct'],'g')+'% step SL on every trade, exit TS cross down / price cross back / trail SL' if cfg['trail_mode']=='trend' else 'Fixed target '+format(cfg['target_pct'],'g')+'% (range/2nd '+format(cfg['target_pct_small'],'g')+'%; 0 = no target exit)'}, SL {cfg['sl_pct']:g}%"}
 
 def _trend_trail_sl(entry_px, peak_px, step_pct=5.0):
     """Stepped trend-trail SL: locks one step behind peak profit.
@@ -2072,14 +2125,18 @@ def swing_trail_sl(lows, entry_idx=0, entry_px=0.0, peak_px=0.0, step_trail_px=0
 def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step=0, context=None):
     """Ramesh SIMPLE RULE only (31 Dec). Paper replay; live follows sig.
 
-    Entry (confirmed bar, ALIGNED fresh event, 31 Dec 14:45):
-      price cross up above other leg (<=3 bars old; cross <=2 or
-      TS dot <=2 bars old), TS>0, margin >=1%, TS rising. Raw held-above +
-      TS>0 is NOT a signal (circled false STRONGs: at-start 09:18,
-      retest recross, restart mid-episode). NO cooldown, NO episode
-      lock (Ramesh): a new fresh cross+dot enters immediately after
-      an exit; one trade per aligned event only. STR optional,
-      Gamma removed, POC alert only.
+    Entry (confirmed bar, ALIGNED fresh event, 31 Dec 14:45/14:58):
+      whichever buy condition completes last - fresh price cross
+      (<=3 bars) + TS>0 rising, OR opening dominance (>=10% above
+      other leg at 09:15, confirmed next bar; PE morning was
+      blocked all day without this), OR held-above TS dot (already
+      above last bar, margin>=10%, entry on dot bar). Opening-noise
+      cross before 09:20 must hold 1 bar (false CE 09:18). Raw
+      held-above + TS>0 with no fresh event is NOT a signal. NO
+      cooldown, NO episode lock (Ramesh): a new aligned event
+      enters immediately after an exit; one trade per event (one
+      opening entry per leg). STR optional, Gamma removed, POC
+      alert only. Symmetric CE/PE.
     Exit % only: target cfg% (default 10%; range/2nd default 5%) or
       SL cfg% (default 8%), or EOD force-exit after entry_until.
     History/replay: configurable max (default 0=unlimited) entries until entry_until (default 15:15). Live risk separate: configurable max live (default 3, 0=unlimited), stop 2 consecutive losses, -2500.
@@ -2131,7 +2188,10 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
         if _adir!=0:
             _ca=pt.get("ce_cross_age",999) if _adir==1 else pt.get("pe_cross_age",999)
             _ta=pt.get("ce_ts_cross_age",999) if _adir==1 else pt.get("pe_ts_cross_age",999)
-            _ekey=(_adir,i-_ca,i-_ta)
+            _kind=pt.get("aligned_kind","cross")
+            # one opening entry per leg; tsdot keyed by dot bar;
+            # cross keyed by cross+dot bars (999 ages clamped)
+            _ekey=(_adir,"open") if _kind=="open" else ((_adir,"tsdot",i-_ta) if _kind=="tsdot" else (_adir,i-min(_ca,60),i-min(_ta,60)))
             if _ekey not in seen_aligned_events:
                 seen_aligned_events.add(_ekey); _aligned_fresh=True
         if cc<=0 or pc<=0:
@@ -2226,7 +2286,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
                     swing_low_px=swing_sl_px=0.0
                     lbl="STRONG CE BUY" if want==1 else "STRONG PE BUY"
                     pills.append({"t":ts,"txt":f"▲ {lbl} ₹{entry_px:.2f} | {'Trail ON (target 0%)' if (trade_trail and target_pct<=0) else ('Trail@'+format(target_pct,'g')+'% ₹'+format(target_px,'.2f') if trade_trail else ('Target OFF (0%, manual)' if target_pct<=0 else 'Target '+format(target_pct,'g')+'% ₹'+format(target_px,'.2f')))} | SL ₹{sl_px:.2f} ({sl_source})","clr":"#059669" if want==1 else "#dc2626"})
-                    markers.append({"idx":i,"px":entry_px,"lbl":f"▲ {'CE' if want==1 else 'PE'} STRONG","clr":"#059669" if want==1 else "#dc2626","above":True,"leg":"ce" if want==1 else "pe","other_px":round(pc if want==1 else cc,2),"entry":entry_px,"sl":sl_px,"t":ts,"ts_val":pt.get("ce_ts",0) if want==1 else pt.get("pe_ts",0),"cross_age":pt.get("ce_cross_age",999) if want==1 else pt.get("pe_cross_age",999),"ts_cross_age":pt.get("ce_ts_cross_age",999) if want==1 else pt.get("pe_ts_cross_age",999)})
+                    markers.append({"idx":i,"px":entry_px,"lbl":f"▲ {'CE' if want==1 else 'PE'} STRONG","clr":"#059669" if want==1 else "#dc2626","above":True,"leg":"ce" if want==1 else "pe","other_px":round(pc if want==1 else cc,2),"entry":entry_px,"sl":sl_px,"t":ts,"ts_val":pt.get("ce_ts",0) if want==1 else pt.get("pe_ts",0),"cross_age":pt.get("ce_cross_age",999) if want==1 else pt.get("pe_cross_age",999),"ts_cross_age":pt.get("ce_ts_cross_age",999) if want==1 else pt.get("pe_ts_cross_age",999),"aligned_kind":pt.get("aligned_kind","")})
     last_b=bars[-1]; last_pt=series[-1] if series else {}
     open_pts=round((float(last_b["cc"]) if active_dir==1 else float(last_b["pc"]))-entry_px,2) if active_dir else 0.0
     if active_dir:
@@ -2244,7 +2304,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
     else:
         nxt=_next_target_pct(_cfg, last_pt.get("range_bound"), trades_cnt)
         st_txt=(f"⏸ WAIT [{_guard_reason}] · Live ({trades_cnt}/{'∞' if _cfg['max_trades_live']==0 else _cfg['max_trades_live']}) · History {hist_trades} trades" if _guard_blocked else
-                f"⏸ WAIT [SIMPLE: Aligned price cross <=3 bars + TS>0 · {'Trend trail '+format(_cfg['trail_step_pct'],'g')+'% steps, every trade' if _cfg['trail_mode']=='trend' else 'Fixed target'} · Target {nxt:g}%{' (trail ON from entry)' if (_cfg['trail_mode']=='trend' and nxt==0) else (' (OFF/manual)' if nxt==0 else '')} · SL {_cfg['sl_pct']:g}% · Entry till {_cfg['entry_until']}] · Live ({trades_cnt}/{'∞' if _cfg['max_trades_live']==0 else _cfg['max_trades_live']}) · History {hist_trades}/{'∞' if _cfg['max_trades_history']==0 else _cfg['max_trades_history']} trades")
+                f"⏸ WAIT [SIMPLE: Aligned cross/open/TS-dot + TS>0 · {'Trend trail '+format(_cfg['trail_step_pct'],'g')+'% steps, every trade' if _cfg['trail_mode']=='trend' else 'Fixed target'} · Target {nxt:g}%{' (trail ON from entry)' if (_cfg['trail_mode']=='trend' and nxt==0) else (' (OFF/manual)' if nxt==0 else '')} · SL {_cfg['sl_pct']:g}% · Entry till {_cfg['entry_until']}] · Live ({trades_cnt}/{'∞' if _cfg['max_trades_live']==0 else _cfg['max_trades_live']}) · History {hist_trades}/{'∞' if _cfg['max_trades_history']==0 else _cfg['max_trades_history']} trades")
         st_bg="#334155"
     realized=round(sum(t["pts"] for t in closed),2); net_pts=round(realized+open_pts,2)
     hist=list(reversed(closed))
@@ -2285,7 +2345,7 @@ def evaluate_priority_signals(bars, is_sensex, lot_qty, spot=0.0, strike=0, step
         "smi_hold":False,"smi_strong_dir":0,"smi_label":"WAIT","profit_trail_active":bool(active_dir and trail_active),
         "locked_pts":locked_pts,"locked_rs":round(locked_pts*lot_qty,0),
         "trail_next_step_sl":_trail_next_sl,"trail_next_peak":_trail_next_peak,
-        "trail_rule":f"Aligned price cross (<=3 bars) + TS>0 rising, >=1% margin, no cooldown/lock; {'trend trail '+format(_cfg['trail_step_pct'],'g')+'% SL steps after '+format(_cfg['target_pct'],'g')+'%'+(' (0 = ON from entry)' if _cfg['target_pct']==0 else '')+' on every trade, exit TS cross down/price cross back/trail SL' if _cfg['trail_mode']=='trend' else 'fixed target '+format(_cfg['target_pct'],'g')+'% (range/2nd '+format(_cfg['target_pct_small'],'g')+'%; 0 = no target exit)'}, SL {_cfg['sl_pct']:g}%, entries till {_cfg['entry_until']}",
+        "trail_rule":f"Aligned fresh cross / opening dominance / held-above TS dot + TS>0, no cooldown/lock; {'trend trail '+format(_cfg['trail_step_pct'],'g')+'% SL steps after '+format(_cfg['target_pct'],'g')+'%'+(' (0 = ON from entry)' if _cfg['target_pct']==0 else '')+' on every trade, exit TS cross down/price cross back/trail SL' if _cfg['trail_mode']=='trend' else 'fixed target '+format(_cfg['target_pct'],'g')+'% (range/2nd '+format(_cfg['target_pct_small'],'g')+'%; 0 = no target exit)'}, SL {_cfg['sl_pct']:g}%, entries till {_cfg['entry_until']}",
         "simple_config":_cfg,"manual_poc":_manual_poc(),
         "peak_profit_pts":round(peak_px-entry_px,2) if active_dir else 0.0,
         "ce_mid":0.0,"pe_mid":0.0,"orb_tgts":[round(target_px,2)] if active_dir else [],
@@ -2308,10 +2368,13 @@ def load_chain_and_bars(idx_name, req_exp="", req_strike=0, reset_rotation=True)
         cfg = INDEX_CFG[idx_name]
         now_ist = datetime.now(IST)
         under_id = int(cfg["spot_id"])
-        exp_resp = api.expiry_list(under_security_id=under_id, under_exchange_segment=cfg["idx_exch"])
-        raw_exps = exp_resp.get("data", dict()).get("data", list()) if isinstance(exp_resp, dict) else list()
         today_iso = now_ist.strftime("%Y-%m-%d")
-        valid_exps = sorted([e for e in raw_exps if isinstance(e, str) and e >= today_iso])[:6] or ["2026-12-29"]
+        valid_exps = _expiry_cache.get((idx_name, today_iso))
+        if not valid_exps:
+            exp_resp = api.expiry_list(under_security_id=under_id, under_exchange_segment=cfg["idx_exch"])
+            raw_exps = exp_resp.get("data", dict()).get("data", list()) if isinstance(exp_resp, dict) else list()
+            valid_exps = sorted([e for e in raw_exps if isinstance(e, str) and e >= today_iso])[:6] or ["2026-12-29"]
+            _expiry_cache.clear(); _expiry_cache[(idx_name, today_iso)] = valid_exps
         if req_exp and req_exp not in valid_exps and idx_name==state.get("index"):
             _msg=f"EXPIRY BLOCKED: requested {req_exp} not in Dhan list for {idx_name} - header/data unchanged, no trades"
             with lock:
@@ -2343,7 +2406,7 @@ def load_chain_and_bars(idx_name, req_exp="", req_strike=0, reset_rotation=True)
                 pass
         all_k = sorted([int(k) for k in s_map.keys()])
         strikes = [k for k in all_k if abs(k - atm) <= cfg["step"] * 10] or all_k[:21]
-        if req_strike and int(req_strike) not in s_map and idx_name==state.get("index"):
+        if req_strike and str(int(req_strike)) not in s_map and idx_name==state.get("index"):
             # Wrong strike: BLOCK. Never silently trade ATM/other strike
             # under the requested header (31 Dec signal mismatch).
             _msg=f"STRIKE BLOCKED: requested {int(req_strike)} not in {idx_name} {chosen_exp} chain - header/data unchanged, no trades"
@@ -2351,9 +2414,9 @@ def load_chain_and_bars(idx_name, req_exp="", req_strike=0, reset_rotation=True)
                 state["data_warning"]=_msg; state["stopped"]=True; state["auto_trade"]=False
                 state["last_update"]=_msg[:80]; log_order("⚠️ "+_msg)
             return
-        if req_strike and int(req_strike) in s_map and int(req_strike) not in strikes:
+        if req_strike and str(int(req_strike)) in s_map and int(req_strike) not in strikes:
             strikes=sorted(strikes+[int(req_strike)])
-        sel_st = int(req_strike) if req_strike and int(req_strike) in s_map else (atm if atm in strikes else (strikes[len(strikes) // 2] if strikes else atm))
+        sel_st = int(req_strike) if req_strike and str(int(req_strike)) in s_map else (atm if atm in strikes else (strikes[len(strikes) // 2] if strikes else atm))
         _st_warn = ""
 
         with lock:
@@ -2381,7 +2444,7 @@ def load_chain_and_bars(idx_name, req_exp="", req_strike=0, reset_rotation=True)
                 state["strike_trade_count"] = 0
                 state["next_prod"] = "INTRA"
 
-        refresh_bars_and_signals()
+        schedule_refresh(force=True)  # single-flight; START unblocks when it lands
     except Exception as e:
         with lock:
             state["last_update"] = f"Err: {str(e)[:35]}"
@@ -2475,12 +2538,27 @@ def refresh_bars_and_signals():
     if not api or sel not in s_map:
         return
     pair = s_map[sel]
+    _t0 = time.time()
     now_ist = datetime.now(IST)
     d_str = now_ist.strftime("%Y-%m-%d")
-    f_dt, t_dt = f"{d_str} 09:15:00", now_ist.strftime("%Y-%m-%d %H:%M:%S")
-
-    raw_ce = api.intraday_minute_data(str(pair["ce_id"]), cfg["seg"], "OPTIDX", f_dt, t_dt)
-    raw_pe = api.intraday_minute_data(str(pair["pe_id"]), cfg["seg"], "OPTIDX", f_dt, t_dt)
+    t_dt = now_ist.strftime("%Y-%m-%d %H:%M:%S")
+    # Incremental: full day only first load / context change; after
+    # that fetch last ~3 min and merge into cached full-day bars.
+    _cache_key = f"{idx}:{sel}:{state.get('selected_exp','')}:{d_str}"
+    _cached = list(_bars_cache["bars"]) if _bars_cache.get("key") == _cache_key else []
+    _incr = bool(_cached) and _cached[-1]["t"] >= (now_ist - timedelta(minutes=10)).strftime("%H:%M")
+    if _incr:
+        _from = datetime.strptime(_cached[-1]["t"], "%H:%M") - timedelta(minutes=2)
+        f_dt = f"{d_str} {_from.strftime('%H:%M')}:00"
+    else:
+        f_dt = f"{d_str} 09:15:00"
+    # CE + PE + quote in parallel (was 3 sequential Dhan calls).
+    with ThreadPoolExecutor(max_workers=3) as _ex:
+        _f_ce = _ex.submit(api.intraday_minute_data, str(pair["ce_id"]), cfg["seg"], "OPTIDX", f_dt, t_dt)
+        _f_pe = _ex.submit(api.intraday_minute_data, str(pair["pe_id"]), cfg["seg"], "OPTIDX", f_dt, t_dt)
+        _f_q = _ex.submit(api.quote_data, securities={cfg["idx_exch"]: [int(cfg["spot_id"])], cfg["seg"]: [int(pair["ce_id"]), int(pair["pe_id"])]})
+        raw_ce, raw_pe, raw_q = _f_ce.result(), _f_pe.result(), _f_q.result()
+    _load_timing.update({"fetch_ms": int((time.time()-_t0)*1000), "incremental": _incr, "from": f_dt[11:16]})
     ce_r = raw_ce.get("data", dict()) if isinstance(raw_ce, dict) and isinstance(raw_ce.get("data"), dict) else dict()
     pe_r = raw_pe.get("data", dict()) if isinstance(raw_pe, dict) and isinstance(raw_pe.get("data"), dict) else dict()
 
@@ -2496,13 +2574,17 @@ def refresh_bars_and_signals():
             except Exception: pass
         return out
     _ce_by,_pe_by=_by_ts(ce_r),_by_ts(pe_r)
-    bars=list()
+    _fresh={}
     for ts in sorted(set(_ce_by)&set(_pe_by)):
         co,ch,cl,cc,cv=_ce_by[ts]; po,ph,pl,pc,pv=_pe_by[ts]
-        bars.append({"t":ts,"co":co,"ch":ch,"cl":cl,"cc":cc,"cv":cv,"po":po,"ph":ph,"pl":pl,"pc":pc,"pv":pv,"ce_ts":0.0,"pe_ts":0.0})
-
-    #q = api.quote_data(securities={cfg["idx_exch"]: [int(cfg["spot_id"])], cfg["seg"]: [int(pair["ce_id"]), int(pair["pe_id"])]}).get("data", dict()).get("data", dict())
-    raw_q = api.quote_data(securities={cfg["idx_exch"]: [int(cfg["spot_id"])], cfg["seg"]: [int(pair["ce_id"]), int(pair["pe_id"])]})
+        _fresh[ts]={"t":ts,"co":co,"ch":ch,"cl":cl,"cc":cc,"cv":cv,"po":po,"ph":ph,"pl":pl,"pc":pc,"pv":pv,"ce_ts":0.0,"pe_ts":0.0}
+    if _incr and _fresh:
+        _merged={b["t"]: b for b in _cached}; _merged.update(_fresh)
+        bars=[_merged[ts] for ts in sorted(_merged)]
+    else:
+        bars=[_fresh[ts] for ts in sorted(_fresh)]
+    if bars:
+        _bars_cache["key"]=_cache_key; _bars_cache["bars"]=list(bars)
     q = raw_q.get("data", dict()).get("data", dict()) if isinstance(raw_q, dict) and isinstance(raw_q.get("data"), dict) else dict()
     
     sp_live = float(q.get(cfg["idx_exch"], dict()).get(cfg["spot_id"], dict()).get("last_price", 0) or state["spot"])
@@ -2632,6 +2714,8 @@ def refresh_bars_and_signals():
             "consecutive_losses":_cl,"net_rs":pnl.get("live_net_rs",0.0),
             "trades_today":sig["trades"]})
         state["last_update"] = now_ist.strftime("%H:%M:%S IST (STOPPED)" if state["stopped"] else "%H:%M:%S IST (RUNNING)")
+        _load_timing["total_ms"]=int((time.time()-_t0)*1000); _load_timing["bars"]=len(bars)
+        state["load_timing"]=dict(_load_timing)
         auto_on = state["auto_trade"]
         pos = state["live_pos"]
         is_stopped = state["stopped"]
@@ -2694,14 +2778,38 @@ def refresh_bars_and_signals():
                 with lock:
                     state["live_pos"] = {"side": side_s, "sec_id": sec_s, "qty": lot_qty, "prod": prod_use, "entry": ce_live if want_dir == 1 else pe_live}
 
+def schedule_refresh(force=False):
+    """Coalesce refresh requests: one running + at most one pending.
+    Worker ticks (force=False) are dropped while a refresh runs;
+    explicit START/cfg (force=True) queue exactly one follow-up."""
+    with _refresh_guard:
+        if _refresh_state["running"]:
+            if force: _refresh_state["pending"] = True
+            return False
+        _refresh_state["running"] = True
+    def _run():
+        while True:
+            try:
+                refresh_bars_and_signals()
+            except Exception as e:
+                with lock:
+                    state["last_update"] = f"Retry: {str(e)[:28]}"
+            with _refresh_guard:
+                if _refresh_state["pending"]:
+                    _refresh_state["pending"] = False
+                    continue
+                _refresh_state["running"] = False
+                return
+    threading.Thread(target=_run, daemon=True).start()
+    return True
+
 def worker():
     while True:
         try:
             if dhan_client["api"]:
-                refresh_bars_and_signals()
-        except Exception as e:
-            with lock:
-                state["last_update"] = f"Retry: {str(e)[:28]}"
+                schedule_refresh()
+        except Exception:
+            pass
         time.sleep(5.0)
 @app.route("/api/connect", methods=["POST"])
 @require_app_password
@@ -2755,7 +2863,7 @@ def api_cfg():
             state["max_trades"]=state["simple_config"]["max_trades_live"]; state.setdefault("risk",{})["max_trades_day"]=state["max_trades"]
             log_order(f"SIMPLE -> Target {state['simple_config']['target_pct']:g}% · Range/2nd {state['simple_config']['target_pct_small']:g}% · SL {state['simple_config']['sl_pct']:g}% · Trail {state['simple_config']['trail_mode']} {state['simple_config']['trail_step_pct']:g}% steps · History max {state['simple_config']['max_trades_history'] or 'unlimited'} · Live max {state['simple_config']['max_trades_live'] or 'unlimited'} · Entry till {state['simple_config']['entry_until']}")
             if dhan_client["api"]:
-                threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
+                schedule_refresh(force=True)
             return jsonify({"ok": True, "simple_config": state["simple_config"]})
         if any(k in d for k in ("manual_ce_poc","manual_pe_poc","manual_poc_clear")):
             _mp=_manual_poc(state.get("manual_poc"))
@@ -2772,7 +2880,7 @@ def api_cfg():
                 _manual_poc_save_current()
             log_order(f"MANUAL POC -> CALL {_mp['ce']:g} · PUT {_mp['pe']:g} (0=auto)")
             if dhan_client["api"]:
-                threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
+                schedule_refresh(force=True)
             return jsonify({"ok": True, "manual_poc": _mp})
         if "show_dex" in d or "show_dom" in d or "show_smi" in d or "show_cpr" in d:
             cfg_ui=state.setdefault("ui_config",{"show_dex":False,"show_dom":False,"show_smi":False,"show_cpr":False})
@@ -2856,9 +2964,9 @@ def api_cfg():
         if _load_args:
             threading.Thread(target=load_chain_and_bars, args=_load_args, daemon=True).start()
         elif dhan_client["api"]:
-            threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
+            schedule_refresh(force=True)
     elif dhan_client["api"]:
-        threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
+        schedule_refresh(force=True)
     return jsonify({"ok": True})
 
 @app.route("/api/reset", methods=["POST"])
@@ -2873,7 +2981,7 @@ def api_reset():
         # Reset only restarts live budget/session (paper: from 09:15).
         log_order("🔄 LIVE BUDGET & ROTATION RESET · FULL-DAY HISTORY PRESERVED (STOP STATE PRESERVED)")
     if dhan_client["api"]:
-        threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
+        schedule_refresh(force=True)
     return jsonify({"ok": True})
 
 @app.route("/api/stop", methods=["POST"])
@@ -2894,7 +3002,13 @@ def api_stop():
 @app.route("/api/start", methods=["POST"])
 @require_app_password
 def api_start():
+    _d = request.json or dict()
     with lock:
+        if "manual_ce_poc" in _d or "manual_pe_poc" in _d:
+            _cur=_manual_poc(state.get("manual_poc"))
+            if "manual_ce_poc" in _d: _cur["ce"]=_d["manual_ce_poc"]
+            if "manual_pe_poc" in _d: _cur["pe"]=_d["manual_pe_poc"]
+            state["manual_poc"]=_manual_poc(_cur); _manual_poc_save_current()
         _mp=_manual_poc(state.get("manual_poc"))  # POC optional alert-only: START never blocked on POC zero/stale
         if not int(state.get("selected_strike",0) or 0) or not _ctx_matches(state.get("data_context")):
             _msg="STRIKE DATA NOT READY: wait until header strike data loads (no mismatch), then START"
@@ -2906,14 +3020,30 @@ def api_start():
         if state["auto_trade"]:
             state["start_hm"] = datetime.now(IST).strftime("%H:%M")
         log_order(f"▶️ START CLICKED · RUNNING ON {state['index']} {state['selected_strike']}")
+        # Instant feedback: banner flips now, not after full refresh.
+        if int(state.get("sig",{}).get("dir",0) or 0) == 0:
+            state["sig"]["status"] = f"▶️ RUNNING [{state['index']} {state['selected_strike']}] · refreshing..."
+            state["sig"]["bg"] = "#065f46"
+        state["last_update"] = datetime.now(IST).strftime("%H:%M:%S IST (RUNNING)")
     if dhan_client["api"]:
-        threading.Thread(target=refresh_bars_and_signals, daemon=True).start()
+        schedule_refresh(force=True)
     return jsonify({"ok": True})
 
 @app.route("/api/state")
 def api_state():
+    # strike_map is server-only; serialising it under lock every 1s
+    # poll blocked START/cfg lock acquisition. Copy shallow, dump
+    # outside lock, retry if a nested dict mutates mid-dump.
+    for _try in range(3):
+        with lock:
+            _payload = dict(state); _payload["strike_map"] = {}
+            _payload.pop("manual_poc_store", None)
+        try:
+            return jsonify(_payload)
+        except (RuntimeError, ValueError):
+            continue
     with lock:
-        return jsonify(state)
+        return jsonify(dict(state, strike_map={}))
 HTML = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <title>⚡ OpenTime ZonalEdge Scalp</title>
 <style>
@@ -3054,7 +3184,7 @@ HTML += '<div class="kpi" id="cprBox" style="margin:4px 0;display:none"><span>CP
 HTML += '<div style="font-size:11px;font-weight:800;margin-top:4px">Prev Day H <input id="cprH" type="number" step="0.05" style="width:82px"> L <input id="cprL" type="number" step="0.05" style="width:82px"> C <input id="cprC" type="number" step="0.05" style="width:82px"> <button onclick="saveCpr()" style="background:#334155">Set CPR</button> <span style="color:var(--sub)">(blank = auto)</span></div></div>'
 HTML += '<div class="box" style="overflow-x:auto" id="scrollWrap"><canvas id="cv" height="270"></canvas>'
 HTML += '<div id="tsPaneWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
-HTML += '<div style="font-size:10px;font-weight:800;color:#38bdf8;padding-left:10px">TS TRENDSCALPER CE (BLUE) / PE (RED) -100 TO +100 - DOT = ZERO CROSS UP - BUY = ALIGNED PRICE CROSS (<=3 BARS) + TS>0 RISING</div>'
+HTML += '<div style="font-size:10px;font-weight:800;color:#38bdf8;padding-left:10px">TS TRENDSCALPER CE (BLUE) / PE (RED) -100 TO +100 - DOT = ZERO CROSS UP - BUY = ALIGNED PRICE CROSS / OPENING DOMINANCE / TS DOT + TS>0</div>'
 HTML += '<canvas id="tsCv" height="145"></canvas></div>'
 HTML += '<div id="strGammaWrap" style="border-top:1px dashed #334155;margin-top:4px;padding-top:4px">'
 HTML += '<div style="font-size:10px;font-weight:800;color:#f59e0b;padding-left:10px">STR CE (GREEN) / PE (RED) - SCALE +60 TO -120 - ZERO CROSS = TRIANGLE (STR optional, not a gate)</div>'
@@ -3340,9 +3470,11 @@ async function toggleStopStart(){
     await fetch('/api/stop',{method:'POST'});
   } else {
     const ce=Number(document.getElementById('manualCePoc').value||0), pe=Number(document.getElementById('manualPePoc').value||0);
-    if(ce>0||pe>0) await saveManualPoc();  // POC optional alert-only: START not blocked
+    if(ce>0||pe>0) _mpSaveMap(ce,pe);  // POC rides with START: one request, no extra cfg/refresh
     beep(880, 0.2);
-    const r=await fetch('/api/start',{method:'POST'});
+    document.getElementById('upd').innerText = 'Starting...';
+    const r=await fetch('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({manual_ce_poc:ce,manual_pe_poc:pe})});
+    poll();
     try{ const j=await r.json(); if(j&&j.ok===false&&j.error) alert(j.error); }catch(e){}
   }
 }
@@ -3720,7 +3852,9 @@ new Array(cvEl, tsCvEl, smiCvEl).forEach(el => { if(!el) return;
 });
 """
 HTML += """
+let _pollBusy=false;
 async function poll(){
+  if(_pollBusy) return; _pollBusy=true;
   try{
     pulsePhase += 1;
     const d = await (await fetch('/api/state')).json();
@@ -3972,9 +4106,9 @@ HTML += """
     const domRow = (lbl,buy,sell) => { const tot=(buy||0)+(sell||0); const bp=tot?Math.round(100*(buy||0)/tot):50; return '<div style="margin-top:3px"><b>'+lbl+'</b> Buy '+fmtPow(buy)+' / Sell '+fmtPow(sell)+' (Net '+fmtPow((buy||0)-(sell||0))+')</div><div style="display:flex;height:9px;border-radius:3px;overflow:hidden;background:#ef4444"><span style="display:block;height:9px;background:#10b981;width:'+bp+'%"></span></div>'; };
     document.getElementById('domBox').innerHTML = domRow('CE',dm.ce_buy_vol,dm.ce_sell_vol) + domRow('PE',dm.pe_buy_vol,dm.pe_sell_vol) + '<div style="color:var(--sub);margin-top:2px">Last '+(dm.bars||0)+' candles, direction split - not real depth</div>';
     draw(d);
-  }catch(e){}
+  }catch(e){} finally{ _pollBusy=false; }
 }
-setInterval(poll, 1000);
+setInterval(poll, 1000); poll();
 """
 HTML += '<' + '/script><' + '/body><' + '/html>'
 
