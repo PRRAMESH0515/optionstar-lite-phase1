@@ -67,7 +67,7 @@ state = {
     "risk": {"auto_lots": 1, "max_trades_day": 3, "max_consecutive_losses": 2,
              "daily_loss_stop_rs": -2500, "blocked": False, "reason": "",
              "consecutive_losses": 0, "net_rs": 0.0},
-    "live_pos": None, "data_warning": "",
+    "live_pos": None, "live_order_error": "", "data_warning": "",
     "data_context": {"index": "", "strike": 0, "exp": "", "date": "", "pending": True},  # header/data parity guard (31 Dec)
     "order_logs": list(),
     "last_update": "Paste Dhan Token & Click Connect",
@@ -183,10 +183,24 @@ def place_dhan_mkt(txn, sec_id, qty, exch_str, prod_mode, label):
         )
         ok = isinstance(resp, dict) and str(resp.get("status", "")).lower() == "success"
         rem = resp.get("remarks", resp.get("data", resp)) if isinstance(resp, dict) else resp
-        log_order(f"{label} [{prod_mode}] ({txn} {qty}) -> {'OK' if ok else str(rem)[:55]}")
+        # Full Dhan remarks: DH-905 is generic (Input_Exception / Invalid
+        # IP) - truncating at 55 chars hid error_message on 1 Jan, so the
+        # exact rejection reason was invisible. Keep whole message.
+        detail = "OK" if ok else str(rem)[:400]
+        log_order(f"{label} [{prod_mode}] ({txn} {qty} sec={sec_id} seg={seg_val}) -> {detail}")
+        with lock:
+            state["live_order_error"] = "" if ok else detail
+            if not ok:
+                # Live rejection (e.g. DH-905 static-IP): stop auto so app
+                # does not keep signalling/counting trades with no Dhan fill.
+                state["auto_trade"] = False
+                log_order("⛔ LIVE ORDER REJECTED -> AUTO OFF. Check Dhan static IP / remarks, fix, then GO LIVE again.")
         return ok
     except Exception as e:
-        log_order(f"ERR {label}: {str(e)[:55]}")
+        log_order(f"ERR {label}: {str(e)[:400]}")
+        with lock:
+            state["live_order_error"] = str(e)[:400]
+            state["auto_trade"] = False
         return False
 # ============================================================================
 # PHASE 1: OptionStar-style indicators (APPROXIMATIONS - validate vs screenshots)
